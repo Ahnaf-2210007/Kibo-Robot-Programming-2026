@@ -3,9 +3,9 @@
 #include <platform_msgs/UserLogic.h>
 #include <platform_msgs/StopProcessingUserNode.h>
 #include <geometry_msgs/PoseStamped.h>
-#include <ib2_msgs/CtlCommandAction.h>
-#include <ib2_msgs/CtlStatusType.h>
-#include <ib2_msgs/CtlStatus.h>
+#include <geometry_msgs/WrenchStamped.h>
+#include <tf/transform_datatypes.h>
+#include "../include/wrench_control.h"
 #include <ib2_msgs/Navigation.h>
 #include "../include/pose_route.h"
 #include "../include/judge_geometry.h"
@@ -38,7 +38,7 @@ struct CheckpointTarget {
 class UserTemplate {
 public:
     explicit UserTemplate(ros::NodeHandle& nh) : nh_(nh),
-        command_("/ctl/command", true), checkpoint_("/event/checkpoint_passed", true) {
+        checkpoint_("/event/checkpoint_passed", true) {
         start_service_ = nh_.serviceClient<krpc_ib2_msgs::MissionStart>("/event/mission_start");
         finish_service_ = nh_.serviceClient<krpc_ib2_msgs::MissionFinished>("/event/mission_finished");
         checkpoints_service_ = nh_.serviceClient<krpc_ib2_msgs::CheckPoints>("/mission/get_checkpoints");
@@ -50,7 +50,9 @@ public:
         nh_.param("finish_margin", finish_margin_, 2.0);
         nh_.param("linear_speed_estimate", linear_speed_, 0.10);
         nh_.param("angular_speed_estimate", angular_speed_, 0.15);
-        nh_.param("edge_overhead", edge_overhead_, 18.0);
+        nh_.param("edge_overhead", edge_overhead_, 2.0);
+        nh_.param("mission_target_time", target_time_, 240.0);
+        configureWrench();
         nh_.param("position_tolerance", position_tolerance_, 0.04);
         nh_.param("angle_tolerance", angle_tolerance_, 0.12);
         nh_.param("linear_velocity_tolerance", linear_tolerance_, 0.02);
@@ -73,69 +75,163 @@ public:
         navigation_sub_ = nh_.subscribe("/sensor_fusion/navigation", 1, &UserTemplate::navigationCallback, this);
         for (double value : {server_timeout_, service_timeout_, move_timeout_, judge_timeout_})
             if (!std::isfinite(value) || value <= 0) throw std::runtime_error("Timeout parameters must be finite and positive");
-        status_sub_ = nh_.subscribe("/ctl/status", 1, &UserTemplate::statusCallback, this);
         start_sub_ = nh_.subscribe("/ib2_user/start", 1, &UserTemplate::startCallback, this);
         stop_service_ = nh_.advertiseService("/ib2_user/stop", &UserTemplate::stopProcessing, this);
         ros::param::set("/ib2_user/ready", true);
-        ROS_INFO("C++ V6 ready: Level-3 geometry gates and stricter goal settling");
+        ROS_INFO("C++ V7 ready: direct body wrench, target %.1fs, deadline %.1fs", target_time_, mission_limit_);
     }
 
     void run() {
         ros::AsyncSpinner spinner(2);
         spinner.start();
+        control_thread_ = std::thread(&UserTemplate::controlLoop, this);
         ros::waitForShutdown();
         stopped_ = true;
         cancelActions();
+        control_exit_ = true;
+        if (control_thread_.joinable()) control_thread_.join();
         spinner.stop();
     }
 
 private:
     ros::NodeHandle nh_;
-    ros::Subscriber start_sub_, status_sub_;
-    std::mutex status_mutex_;
-    ib2_msgs::CtlStatus status_;
-    ros::WallTime status_received_;
+    ros::Subscriber start_sub_;
     ros::ServiceServer stop_service_;
-    actionlib::SimpleActionClient<ib2_msgs::CtlCommandAction> command_;
     actionlib::SimpleActionClient<krpc_ib2_msgs::CheckpointPassedAction> checkpoint_;
     ros::ServiceClient start_service_, finish_service_, checkpoints_service_;
     std::atomic<bool> started_{false}, stopped_{false};
     std::mutex action_mutex_;
-    bool moving_ = false, judging_ = false;
+    bool judging_ = false;
     double server_timeout_, service_timeout_, move_timeout_, judge_timeout_;
     double mission_limit_, finish_margin_, linear_speed_, angular_speed_, edge_overhead_;
     double position_tolerance_, angle_tolerance_, linear_tolerance_, angular_tolerance_;
     double stable_duration_, settle_timeout_;
     double goal_position_tolerance_, goal_stable_duration_, band_margin_;
     std::atomic<double> mission_deadline_{0.0};
+    double target_time_ = 240.0, mission_started_ = 0.0;
+    double navigation_sim_received_ = 0.0;
+    wrench_control::Config control_config_;
+    wrench_control::Controller controller_;
+    ros::Publisher wrench_pub_;
+    std::thread control_thread_;
+    std::atomic<bool> control_exit_{false};
+    std::mutex control_mutex_;
+    bool wrench_active_ = false;
+    tf::Vector3 target_position_;
+    tf::Quaternion target_attitude_;
+
+    void configureWrench() {
+        bool builtin = true;
+        ros::param::get("/platform_launch/ctl_only", builtin);
+        if (builtin) throw std::runtime_error("V7 requires platform_launch/ctl_only=false to avoid competing wrench publishers");
+        nh_.param("wrench_mass", control_config_.mass, 3.216);
+        nh_.param("wrench_max_force", control_config_.force, 0.12);
+        nh_.param("wrench_max_torque", control_config_.torque, 0.006);
+        nh_.param("wrench_max_speed", control_config_.speed, 0.18);
+        nh_.param("wrench_max_rate", control_config_.rate, 0.35);
+        nh_.param("wrench_braking_acceleration", control_config_.braking, 0.025);
+        nh_.param("wrench_angular_braking", control_config_.angular_braking, 0.12);
+        nh_.param("wrench_position_gain", control_config_.position_gain, 0.65);
+        nh_.param("wrench_velocity_gain", control_config_.velocity_gain, 1.6);
+        nh_.param("wrench_attitude_gain", control_config_.attitude_gain, 1.2);
+        nh_.param("wrench_rate_gain", control_config_.rate_gain, 0.04);
+        control_config_.validate();
+        if (!std::isfinite(target_time_) || target_time_ <= 0 || target_time_ > mission_limit_)
+            throw std::runtime_error("Invalid target time");
+        wrench_pub_ = nh_.advertise<geometry_msgs::WrenchStamped>("/ctl/wrench", 1, false);
+    }
+
+    void zeroWrench() {
+        geometry_msgs::WrenchStamped msg;
+        msg.header.stamp = ros::Time::now();
+        msg.header.frame_id = "body";
+        wrench_pub_.publish(msg);
+    }
+
+    void disableWrench() {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        wrench_active_ = false;
+        zeroWrench();
+    }
+
+    void setWrenchTarget(const geometry_msgs::Pose& pose) {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        if (!running()) return;
+        target_position_ = tf::Vector3(pose.position.x, pose.position.y, pose.position.z);
+        tf::quaternionMsgToTF(pose.orientation, target_attitude_);
+        target_attitude_.normalize();
+        wrench_active_ = true;
+    }
+
+    void controlLoop() {
+        double previous_tick = -1.0, last_control_log = -1.0;
+        auto last_tick_wall = ros::WallTime::now();
+        unsigned last_sequence = 0;
+        try {
+            while (ros::ok() && !control_exit_) {
+                {
+                    std::lock_guard<std::mutex> lock(control_mutex_);
+                    const double now = ros::Time::now().toSec();
+                    if (!wrench_active_) {
+                        previous_tick = -1.0;
+                        last_tick_wall = ros::WallTime::now();
+                    } else if (!running()) {
+                        wrench_active_ = false;
+                        zeroWrench();
+                    } else if (previous_tick >= 0 && now < previous_tick) {
+                        throw std::runtime_error("Simulation clock moved backwards during wrench control");
+                    } else if (previous_tick < 0 || now-previous_tick >= 0.02) {
+                        previous_tick = now;
+                        last_tick_wall = ros::WallTime::now();
+                        ib2_msgs::Navigation sample;
+                        unsigned sequence;
+                        if (!navigation(sample, sequence))
+                            throw std::runtime_error("Wrench feedback lost or stale");
+                        tf::Quaternion q;
+                        tf::quaternionMsgToTF(sample.pose.pose.orientation, q);
+                        q.normalize();
+                        const auto& p = sample.pose.pose.position;
+                        const tf::Vector3 position(p.x,p.y,p.z);
+                        if (sequence != last_sequence) {
+                            const double stamp = sample.pose.header.stamp.isZero() ? now : sample.pose.header.stamp.toSec();
+                            controller_.observe(position, q, stamp);
+                            last_sequence = sequence;
+                        }
+                        const auto output = controller_.command(position, q, target_position_, target_attitude_, control_config_);
+                        geometry_msgs::WrenchStamped msg;
+                        msg.header.stamp = ros::Time::now();
+                        msg.header.frame_id = "body";
+                        tf::vector3TFToMsg(output.force, msg.wrench.force);
+                        tf::vector3TFToMsg(output.torque, msg.wrench.torque);
+                        if (wrench_pub_.getNumSubscribers() == 0)
+                            throw std::runtime_error("No subscriber to /ctl/wrench");
+                        wrench_pub_.publish(msg);
+                        if (now-last_control_log >= 1.0) {
+                            ROS_INFO("V7 wrench: distance=%.4f angle=%.4f force=%.4f torque=%.5f nav_seq=%u",
+                                (target_position_-position).length(),
+                                wrench_control::rotationVector(q.inverse()*target_attitude_).length(),
+                                output.force.length(), output.torque.length(), sequence);
+                            last_control_log=now;
+                        }
+                    } else if ((ros::WallTime::now()-last_tick_wall).toSec() > 2.0) {
+                        throw std::runtime_error("Simulation clock stalled during wrench control");
+                    }
+                }
+                ros::WallDuration(0.002).sleep();
+            }
+        } catch (const std::exception& e) {
+            stopped_ = true;
+            disableWrench();
+            ROS_ERROR_STREAM("V7 control fault: " << e.what());
+        }
+        disableWrench();
+    }
+
     ros::Subscriber navigation_sub_;
     std::mutex navigation_mutex_;
     ib2_msgs::Navigation navigation_;
     ros::WallTime navigation_received_;
     unsigned navigation_sequence_ = 0;
-
-    void statusCallback(const ib2_msgs::CtlStatus::ConstPtr& message) {
-        std::lock_guard<std::mutex> lock(status_mutex_);
-        status_ = *message;
-        status_received_ = ros::WallTime::now();
-    }
-
-    bool waitController() {
-        const auto deadline = ros::WallTime::now() + ros::WallDuration(120.0);
-        while (running() && ros::WallTime::now() < deadline) {
-            {
-                std::lock_guard<std::mutex> lock(status_mutex_);
-                const int type = status_.type.type;
-                if (!status_received_.isZero() &&
-                    (ros::WallTime::now() - status_received_).toSec() < 5.0 &&
-                    (type == ib2_msgs::CtlStatusType::KEEP_POSE ||
-                     type == ib2_msgs::CtlStatusType::STAND_BY)) return true;
-            }
-            ros::WallDuration(0.05).sleep();
-        }
-        ROS_ERROR("Controller did not report a fresh idle status; movement withheld");
-        return false;
-    }
 
     bool running() const {
         const double deadline = mission_deadline_.load();
@@ -144,8 +240,8 @@ private:
 
     void cancelActions() {
         std::lock_guard<std::mutex> lock(action_mutex_);
-        if (moving_) command_.cancelGoal();
         if (judging_) checkpoint_.cancelGoal();
+        disableWrench();
     }
 
     bool pause(double seconds) {
@@ -320,29 +416,19 @@ private:
     }
 
     bool move(const CheckpointTarget& target, const geometry_msgs::Pose& command_pose) {
-        if (!waitServer(command_, "/ctl/command") || !waitController()) return false;
-        ib2_msgs::CtlCommandGoal goal;
-        goal.target = target.pose;
-        goal.target.pose = command_pose;
-        goal.target.header.stamp = ros::Time::now();
-        goal.type.type = ib2_msgs::CtlStatusType::MOVE_TO_ABSOLUTE_TARGET;
-        {
-            std::lock_guard<std::mutex> lock(action_mutex_);
-            if (!running()) return false;
-            moving_ = true;
-            command_.sendGoal(goal);
+        setWrenchTarget(command_pose);
+        const double until = ros::Time::now().toSec() + move_timeout_;
+        double last_log = -1.0;
+        while (running() && ros::Time::now().toSec() < until) {
+            if (stableSample(target)) return true;
+            if (ros::Time::now().toSec()-last_log >= 1.0) {
+                logPose(target, "wrench approach");
+                last_log = ros::Time::now().toSec();
+            }
+            if (!pause(0.02)) return false;
         }
-        ROS_INFO("Moving to checkpoint %d", target.checkpoint_id);
-        const bool done = waitAction(command_, move_timeout_, "Movement", &target, !target.is_goal);
-        std::lock_guard<std::mutex> lock(action_mutex_);
-        moving_ = false;
-        const auto result = command_.getResult();
-        ROS_INFO_STREAM("Checkpoint " << target.checkpoint_id << " movement state="
-                        << command_.getState().toString() << " text=" << command_.getState().getText());
-        if (command_.getState() == actionlib::SimpleClientGoalState::LOST) stopped_ = true;
-        if (!result) ROS_ERROR("Movement returned no result");
-        else ROS_INFO("Movement result code: %u", static_cast<unsigned>(result->type));
-        return running() && done && result && result->type == ib2_msgs::CtlCommandResult::TERMINATE_SUCCESS;
+        ROS_WARN("CP %d wrench approach timed out; retaining feedback hold for recovery", target.checkpoint_id);
+        return false;
     }
 
     bool judge(const CheckpointTarget& target) {
@@ -367,8 +453,11 @@ private:
 
     void navigationCallback(const ib2_msgs::Navigation::ConstPtr& message) {
         std::lock_guard<std::mutex> lock(navigation_mutex_);
+        if (!message->pose.header.stamp.isZero() && !navigation_.pose.header.stamp.isZero() &&
+            message->pose.header.stamp <= navigation_.pose.header.stamp) return;
         navigation_ = *message;
         navigation_received_ = ros::WallTime::now();
+        navigation_sim_received_ = ros::Time::now().toSec();
         ++navigation_sequence_;
     }
 
@@ -395,7 +484,12 @@ private:
         std::lock_guard<std::mutex> lock(navigation_mutex_);
         if (navigation_received_.isZero() ||
             (ros::WallTime::now()-navigation_received_).toSec() > 2.0 ||
+            ros::Time::now().toSec()-navigation_sim_received_ > 0.25 ||
             navigation_.status.status == ib2_msgs::NavigationStatus::NAV_OFF) return false;
+        if (!navigation_.pose.header.stamp.isZero()) {
+            const double age=(ros::Time::now()-navigation_.pose.header.stamp).toSec();
+            if (age>0.35 || age < -0.05) return false;
+        }
         sample = navigation_;
         sequence = navigation_sequence_;
         const auto& p = sample.pose.pose.position;
@@ -416,7 +510,9 @@ private:
     }
 
     double travelEstimate(const geometry_msgs::Pose& a, const geometry_msgs::Pose& b) const {
-        return std::max(positionError(a,b)/linear_speed_, angleError(a,b)/angular_speed_) + edge_overhead_;
+        return std::max(wrench_control::motionTime(positionError(a,b), control_config_.speed, control_config_.braking),
+                        wrench_control::motionTime(angleError(a,b), control_config_.rate, control_config_.angular_braking))
+                        + edge_overhead_ + stable_duration_ + 1.0;
     }
 
     judge_geometry::Angles scoringAngles(const geometry_msgs::Pose& pose, const CheckpointTarget& target) {
@@ -493,14 +589,12 @@ private:
         const auto started = ros::Time::now();
         stability_ = StabilityWindow{};
         if (!move(target, command_pose)) return false;
-        const auto arrived = ros::Time::now();
-        if (!settle(target)) return false;
         const auto stable = ros::Time::now();
         bool passed = judge(target);
         if (!passed) stability_ = StabilityWindow{};
         if (!passed && running() && pause(0.5) && settle(target)) passed = judge(target);
-        ROS_INFO("CP %d simulation seconds: movement=%.3f settling=%.3f judgment_and_retry=%.3f",
-                 target.checkpoint_id,(arrived-started).toSec(),(stable-arrived).toSec(),(ros::Time::now()-stable).toSec());
+        ROS_INFO("CP %d simulation seconds: motion_and_settling=%.3f judgment_and_retry=%.3f",
+                 target.checkpoint_id,(stable-started).toSec(),(ros::Time::now()-stable).toSec());
         ROS_INFO("CP %d passed=%d elapsed=%.2f remaining=%.2f", target.checkpoint_id, passed,
                  (ros::Time::now()-started).toSec(), mission_deadline_.load()-ros::Time::now().toSec());
         return passed;
@@ -508,7 +602,14 @@ private:
 
     void mission() {
         // Start the deadline before the service call, conservatively including its latency.
-        mission_deadline_ = ros::Time::now().toSec() + mission_limit_ - finish_margin_;
+        mission_started_ = ros::Time::now().toSec();
+        mission_deadline_ = mission_started_ + mission_limit_ - finish_margin_;
+        const auto connection_deadline=ros::WallTime::now()+ros::WallDuration(server_timeout_);
+        while (running() && wrench_pub_.getNumSubscribers()==0 && ros::WallTime::now()<connection_deadline)
+            ros::WallDuration(0.02).sleep();
+        if (!running() || wrench_pub_.getNumSubscribers()==0)
+            throw std::runtime_error("Wrench subscriber did not connect");
+        setWrenchTarget(actualPose());
         krpc_ib2_msgs::MissionStart start_request;
         if (!call(start_service_, start_request)) return;
         int goal_id = -1;
@@ -587,6 +688,11 @@ private:
             const auto target=candidates[groups[order.front()]];
             const auto command_pose=poses[order.front()];
             const double available = mission_deadline_.load()-ros::Time::now().toSec();
+            const double target_remaining = mission_started_ + target_time_ - ros::Time::now().toSec();
+            ROS_INFO("V7 budget target_remaining=%.2f hard_work_remaining=%.2f estimate=%.2f pending=%zu",
+                     target_remaining, available, estimate, remaining.size());
+            if (estimate > target_remaining)
+                ROS_WARN("240s target at risk: continuing within unchanged control limits and hard deadline");
             const double goal_reserve = travelEstimate(target.pose.pose, goal.pose.pose) + 2.0;
             if (attempts[target.checkpoint_id] > 0 &&
                 available < travelEstimate(current,target.pose.pose) + goal_reserve)
@@ -619,6 +725,8 @@ private:
         if (started_.exchange(true) || !running()) return;
         try {
             mission();
+            ROS_INFO("V7 mission callback completed: elapsed=%.2f target=%.1f hard_limit=%.1f",
+                     ros::Time::now().toSec()-mission_started_,target_time_,mission_limit_);
             if (!stopped_ && ros::Time::now().toSec() >= mission_deadline_.load()) {
                 stopped_ = true;
                 cancelActions();
@@ -641,7 +749,7 @@ private:
         stopped_ = true;
         cancelActions();
         response.result = platform_msgs::StopProcessingUserNodeResponse::SUCCESS;
-        ROS_INFO("Mission stopped; no further goals will be sent");
+        ROS_INFO("User processing stopped and wrench zeroed; zero wrench does not certify physical rest");
         return true;
     }
 };

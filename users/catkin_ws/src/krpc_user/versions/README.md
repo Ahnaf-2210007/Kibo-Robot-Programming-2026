@@ -1,3 +1,88 @@
+# C++ V7 — package 0.7.0
+
+V7 implements direct body-frame `/ctl/wrench` feedback. The launch file disables
+`platform_launch/ctl_only`; V7 sends no `/ctl/command` goals. Keep the V7 launch file
+with the node: copying only the C++ source into a V6 launch is not sufficient.
+The node refuses startup if that launch parameter still enables the built-in controller.
+The platform is responsible for honoring its documented node-selection flags;
+V7 cannot prove publisher exclusivity from that parameter alone.
+
+The target is 240 simulation seconds; the hard budget is 300. Application work
+stops at 298 seconds to reserve two seconds for completion. The 240-second value
+is a planning/reporting target, not a premature mission cutoff. No checkpoint is
+skipped to meet it, and exceeding it does not increase the configured force limits.
+
+## Motion and scoring
+
+- Dedicated feedback thread publishes up to 50 Hz in simulation time, including
+  while route planning, services, settling and checkpoint judgments are running.
+- Position-error-to-velocity cascade uses a braking-distance envelope with a
+  0.20-second delay allowance. Quaternion control follows the shortest rotation
+  and applies angular-rate damping. Both operate concurrently.
+- Filtered pose derivatives estimate world linear/angular velocity; force and
+  angular velocity are rotated into body coordinates. This avoids assuming the
+  undocumented frame of `Navigation.twist`. Existing speed-norm scoring gates
+  still use navigation twist, whose norm is rotation-invariant.
+- The controller continuously corrects the target pose, including during judgment.
+  It does not switch to zero wrench when it reaches a checkpoint.
+- Existing scoring geometry, nominal-pose retry behavior and route/pose DP remain.
+  Movement completes after the Level-3 margins and velocity gates remain valid
+  for 0.4 seconds (ordinary checkpoints) or 1.2 seconds (goal). The judge then
+  performs its own hold interval; that interval is not shortened.
+- Route edge cost uses acceleration-limited translation/rotation estimates plus
+  judgment and settling overhead. Concurrent actuator saturation can make actual
+  time longer than this estimate. Deferred checkpoints are not included in the
+  current candidate-route estimate, so it is not a full remaining-time guarantee.
+
+## Initial parameters (not web-calibrated limits)
+
+| Parameter | Default |
+| --- | --- |
+| wrench_mass | 3.216 kg (local simulator configuration) |
+| wrench_max_force | 0.12 N |
+| wrench_max_torque | 0.006 Nm |
+| wrench_max_speed | 0.18 m/s reference limit |
+| wrench_max_rate | 0.35 rad/s reference limit |
+| wrench_braking_acceleration | 0.025 m/s² |
+| wrench_angular_braking | 0.12 rad/s² |
+| wrench_position_gain | 0.65 /s |
+| wrench_velocity_gain | 1.6 /s |
+| wrench_attitude_gain | 1.2 /s |
+| wrench_rate_gain | 0.04 Nm/(rad/s) |
+
+These force/torque values and gains are engineering starting values, not official
+certified limits. The manual verifies the message and body frames but does not
+specify these tuning values. The joint normalized force/torque budget bounds the
+commands; it is not an exact eight-fan allocation model. Braking assumptions,
+disturbances, derivative filtering and saturation need web-simulator evaluation.
+There is no new obstacle-avoidance planner or collision-free-path guarantee.
+
+## Faults and shutdown
+
+Missing/invalid/stale navigation, backward clock jumps, a clock stalled for two
+wall seconds during control, or a missing wrench subscriber halt the controller
+and publish zero wrench. Zero wrench stops commanded actuation; it does not
+physically brake a drifting vehicle. The stop-service success acknowledges stopped
+user processing, not a measured physical-rest condition. No undocumented mode
+switching or unverified high-level fallback is attempted after a control fault.
+Hold remains active at the final pose after a successful mission-finished response
+until the platform stops the user node or the work deadline is reached.
+
+## Web handoff
+
+Upload `users/kibo_v7.tar.gz` using the usual web slot workflow. Archive structure
+is `catkin_ws/src`, including the unchanged API/message packages. The original V6
+source is preserved at `versions/user_template_node_v6.cpp`.
+
+No build, unit test or simulator run was performed for V7, as requested. Neither
+8/8 Level-3 results nor a 240-second completion time has been demonstrated.
+After the run, save the build output and full results ZIP. Useful lines include
+`V7 wrench`, `V7 budget`, `wrench approach`, checkpoint result messages and
+`V7 control fault`. They distinguish build/startup, feedback, settling, judgment
+and timing failures for the next revision.
+
+---
+
 # C++ V6 — package 0.6.0
 
 The default node chooses the minimum estimated time over eligible checkpoint orders
