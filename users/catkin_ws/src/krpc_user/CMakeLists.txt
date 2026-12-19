@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.0.2)
 project(krpc_user)
 
-## Compile as C++11, supported in ROS Kinetic and newer
-# add_compile_options(-std=c++11)
+## Compile the participant node as C++14.
+add_compile_options(-std=c++14)
 
 ## Find catkin macros and libraries
 ## if COMPONENTS list like find_package(catkin REQUIRED COMPONENTS xyz)
@@ -22,7 +22,7 @@ find_package(catkin REQUIRED COMPONENTS
 )
 
 ## System dependencies are found with CMake's conventions
-# find_package(Boost REQUIRED COMPONENTS system)
+find_package(Boost REQUIRED)
 find_package(OpenCV REQUIRED)
 
 
@@ -127,6 +127,7 @@ catkin_package(
 include_directories(
 # include
   ${catkin_INCLUDE_DIRS}
+  ${Boost_INCLUDE_DIRS}
   ${OpenCV_INCLUDE_DIRS}
 )
 
@@ -150,6 +151,9 @@ catkin_install_python(PROGRAMS
 ## The recommended prefix ensures that target names across packages don't collide
 # Optional C++ user implementation:
 add_executable(user_template_node src/user_template_node.cpp)
+add_executable(user_template_node_v1 versions/user_template_node_v1.cpp)
+add_dependencies(user_template_node_v1 ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+target_link_libraries(user_template_node_v1 ${catkin_LIBRARIES} ${OpenCV_LIBS})
 add_dependencies(user_template_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 
 ## Rename C++ executable without prefix
@@ -177,12 +181,11 @@ target_link_libraries(user_template_node
 
 ## Mark executable scripts (Python etc.) for installation
 ## in contrast to setup.py, you can choose the destination
-# The Python implementation is installed above. Uncomment the C++ target below
-# when selecting user_template_node in the launch file.
+# Both implementations are installed; the launch file selects one.
 
 ## Mark executables for installation
 ## See http://docs.ros.org/melodic/api/catkin/html/howto/format1/building_executables.html
-install(TARGETS user_template_node
+install(TARGETS user_template_node user_template_node_v1
   RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
