@@ -28,35 +28,9 @@
   </node>
 
   <node name="krpc_user" pkg="krpc_user" type="$(arg team_user_script)" output="screen">
-    <param name="mission_target_time" value="240.0" />
-    <param name="mission_time_limit" value="300.0" />
-    <param name="finish_margin" value="2.0" />
-    <param name="wrench_max_force" value="0.12" />
-    <param name="wrench_max_torque" value="0.006" />
-    <param name="wrench_max_speed" value="0.18" />
-    <param name="wrench_max_rate" value="0.35" />
-    <param name="wrench_braking_acceleration" value="0.015" />
-    <param name="wrench_angular_braking" value="0.08" />
-    <param name="wrench_braking_delay" value="0.30" />
-    <param name="wrench_stopping_margin" value="0.04" />
-    <param name="wrench_approach_speed" value="0.06" />
-    <param name="move_timeout" value="75.0" />
-    <param name="judge_timeout" value="8.0" />
-    <param name="route_initial_scale" value="1.0" />
-    <param name="route_reserve_factor" value="1.12" />
-    <param name="edge_overhead" value="1.0" />
-    <param name="mode_min_dwell" value="0.45" />
-    <param name="gain_blend_time" value="0.30" />
-    <param name="estimator_window" value="0.14" />
-    <param name="estimator_filter_time" value="0.08" />
-    <param name="navigation_frames_verified" value="false" />
-    <param name="navigation_linear_frame" value="unverified" />
-    <param name="navigation_angular_frame" value="unverified" />
-    <param name="body_principal_inertia_verified" value="false" />
-    <param name="enable_pose_offsets" value="false" />
-    <!-- Enable only with a verified map in the navigation frame. The generator's
-         DS-coordinate SafeArea is a checkpoint-placement range, not a flight map. -->
-    <param name="boundary_verified" value="false" />
-    <param name="boundary_clearance" value="0.12" />
+    <rosparam command="load" file="$(find krpc_user)/config/controller.yaml" />
+    <rosparam command="load" file="$(find krpc_user)/config/dynamics.yaml" />
+    <rosparam command="load" file="$(find krpc_user)/config/trajectory.yaml" />
+    <rosparam command="load" file="$(find krpc_user)/config/safety.yaml" />
   </node>
 </launch>

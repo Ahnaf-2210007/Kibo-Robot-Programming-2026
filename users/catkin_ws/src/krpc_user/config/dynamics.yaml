@@ -1,0 +1,17 @@
+# Engineering priors. No automatic force/torque cap increases.
+wrench_acceleration: 0.025
+wrench_braking_acceleration: 0.015
+wrench_angular_acceleration: 0.08
+wrench_angular_braking: 0.08
+wrench_braking_delay: 0.30
+adaptive_braking: true
+estimator_window: 0.12
+estimator_filter: 0.08
+# Enable fusion only after verifying BOTH frames and association to pose timestamps.
+navigation_twist_verified: false
+navigation_twist_cotimed: false
+navigation_linear_frame: ""
+navigation_angular_frame: ""
+# Diagonal inertia must be supplied from a verified source before enabling.
+inertia_verified: false
+inertia_diagonal: [0.0, 0.0, 0.0]

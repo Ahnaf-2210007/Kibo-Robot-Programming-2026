@@ -223,3 +223,5 @@ install(TARGETS user_template_node user_template_node_v1
 
 ## Add folders to be run by python nosetests
 # catkin_add_nosetests(test)
+
+install(DIRECTORY launch config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})

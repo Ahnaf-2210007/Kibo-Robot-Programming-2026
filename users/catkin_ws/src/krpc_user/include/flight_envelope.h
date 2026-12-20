@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <limits>
 
 namespace flight_envelope {
 struct Box { tf::Vector3 lower, upper; };
@@ -49,5 +50,29 @@ public:
         }
         return true;
     }
+    std::vector<tf::Vector3> path(const tf::Vector3& start,const tf::Vector3& finish) const {
+        if(segmentFree(start,finish))return {finish};
+        if(!inside(start)||!inside(finish)||obstacles.size()>12)return {};
+        std::vector<tf::Vector3> nodes{start,finish};
+        for(const auto& box:obstacles)for(int bits=0;bits<8;++bits){
+            tf::Vector3 p;
+            for(int k=0;k<3;++k)p[k]=(bits&(1<<k))?box.upper[k]+clearance+0.015:box.lower[k]-clearance-0.015;
+            if(inside(p))nodes.push_back(p);
+        }
+        std::vector<double> distance(nodes.size(),std::numeric_limits<double>::infinity());
+        std::vector<int> parent(nodes.size(),-1);std::vector<bool> done(nodes.size());distance[0]=0;
+        for(size_t step=0;step<nodes.size();++step){
+            int from=-1;for(size_t i=0;i<nodes.size();++i)if(!done[i]&&(from<0||distance[i]<distance[from]))from=i;
+            if(from<0||!std::isfinite(distance[from]))break;if(from==1)break;done[from]=true;
+            for(size_t j=0;j<nodes.size();++j)if(!done[j]&&segmentFree(nodes[from],nodes[j])){
+                double next=distance[from]+(nodes[j]-nodes[from]).length();
+                if(next<distance[j]){distance[j]=next;parent[j]=from;}
+            }
+        }
+        if(parent[1]<0)return {};
+        std::vector<tf::Vector3> result;for(int at=1;at!=0;at=parent[at])result.push_back(nodes[at]);
+        std::reverse(result.begin(),result.end());return result;
+    }
+
 };
 }

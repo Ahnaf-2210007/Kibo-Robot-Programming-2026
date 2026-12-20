@@ -1,0 +1,6 @@
+wrench_stopping_margin: 0.04
+# No physical flight map is inferred from checkpoint-generator SafeArea.
+boundary_verified: false
+boundary_clearance: 0.12
+# When enabling, supply boundary_frame, boundary_min, boundary_max,
+# and optional keepout_boxes (flat groups of six: min xyz, max xyz).

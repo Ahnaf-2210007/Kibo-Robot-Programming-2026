@@ -1,108 +1,138 @@
-# V9: coordinated trajectories and consistent state estimation
+# Replacement V9 — modular synchronized wrench control
 
-V9 implements the supplied Hard-mode comparison's next-version plan while
-preserving the V8 source and submission archive. This is an untested implementation,
-not a claim of the proposed 190–205 s Hard-mode performance.
+This is the replacement implementation based on the instructions in
+`Pasted text(7).txt`. The previous V9 active implementation and upload archive
+were removed, V8 was restored as the baseline, and this implementation was
+written on that baseline. Existing Git history was not rewritten.
 
-## What changed
+## Upload and preserved baseline
 
-| Priority | Implementation |
-| --- | --- |
-| Unified velocity estimator | Sliding-window least-squares pose derivatives followed by a low-pass filter. Control, braking, recovery, emergency stopping and checkpoint velocity gates now use the same estimate. Samples retain navigation timestamps; gaps/outliers reseed the estimator. |
-| Optional navigation fusion | Frame-explicit, innovation-gated blending of documented navigation velocity with pose-derived velocity. Disabled until frame and timestamp association are verified; configuration described below. |
-| Hysteresis/state machine | Normal transitions have a 0.45 s minimum residence time; separate entry/exit thresholds for braking and holding; filtered switching speed; angular-braking latch. Emergency/recovery and critical braking bypass dwell. Safety-brake recovery stays in approach instead of returning directly to full-speed transit. |
-| Coordinated 6-DOF references | A common trapezoidal scalar progress drives translation and shortest-path quaternion rotation, giving both references the same finish time and zero terminal velocity. Duration respects linear/angular reference speed and acceleration constraints. Significant residual motion is damped before starting a new rest-to-rest reference. |
-| Feedforward | Translational acceleration feedforward uses the existing configured mass. Angular-rate reference feedforward is active. Angular acceleration/gyroscopic torque feedforward requires verified principal inertia aligned with body axes and is disabled by default. |
-| Smooth commands | Gains blend over 0.30 s. Noncritical force/torque changes are rate-limited in a consistent world frame, then mapped back to body and constrained to the shared wrench budget. Critical stops bypass slew limiting. |
-| Terminal/goal control | Hold uses final target pose and zero trajectory velocity/acceleration. Goal approach has a 0.045 m/s reference cap, tighter hold-entry position gate, and goal-specific smoothly blended feedback. Official scoring geometry and the existing 1.2 s goal stability requirement remain. |
-| Boundary protection | Retains V8's verified-map box/segment checks and projected-stopping protection. Disabled without a verified navigation-frame map; no fabricated walls or new unverified topics. |
-| Dual route-time models | Expected time uses the same reference-profile timing as control, plus overhead and online movement-class correction. A separate uncertainty reserve uses 1.12 times expected time plus measured residual allowance. Removed the blanket 1.345 V8 prior from expected-time routing. |
-| Budget consistency | An allocated leg must cover its expected duration plus a margin. Excess uncertainty reserve is relaxed first while retaining the future expected-route reserve. If those minimum budgets cannot fit, execution stops explicitly instead of knowingly giving a leg too little time. |
-| Overhead and diagnostics | Fixed-rate 4 Hz telemetry replaces change-triggered telemetry bursts; mode changes have separate event lines. Service and route-planning time are reported separately. Retry-only waits reduced from 1 s to 0.1 s; required judge/stability windows are unchanged. Startup reports subscriber count and which verified-data features are enabled. |
+Upload `users/kibo_v9.tar.gz`. It contains `catkin_ws/src`, including the C++
+node, modular headers, launch file, configuration, API server, and messages.
+The launch entry remains `user_template_node`; no web simulator API or message
+schema has been changed. C++14 and the existing ROS/tf dependencies are used.
 
-The 240 s optimization target and 300 s hard deadline remain. Ordinary application
-work ends at 298 s; controlled stopping is truncated by the hard deadline. Maximum
-force 0.12 N, torque 0.006 Nm, linear reference speed 0.18 m/s and angular reference
-speed 0.35 rad/s remain unchanged. No claim is made that physical velocities cannot
-exceed their reference limits. Movement cap is 75 s, still constrained by the
-per-leg and mission budgets; judgment cap remains 8 s.
+V8 is preserved in `users/version_backups/v8/catkin_ws/src` and the original
+`users/kibo_v8.tar.gz`; its `SHA256.json` manifest remains unchanged. Older
+archived versions are historical source, not the active implementation.
 
-## Verified-data features
+## Targets and unchanged command limits
 
-These configuration switches assert knowledge supplied by the operator. They do
-not automatically verify the simulator, the map, or any physical parameter.
+The performance target is 150 simulation seconds for layouts containing up to
+eight total checkpoints, and 185 seconds for larger layouts. This is selected
+by checkpoint count, not a server-provided Normal/Hard flag. The hard deadline
+is 300 seconds, with two seconds reserved for finishing. A missed performance
+target logs a warning and does not abort the mission or increase force limits.
 
-### Navigation velocity fusion: disabled by default
+Command limits remain 0.12 N force, 0.006 Nm torque, 0.18 m/s reference speed,
+and 0.35 rad/s reference angular speed. These are engineering operating limits,
+not newly verified physical actuator ratings. Motion profiles, allocation and
+feedback do not guarantee that measured speed never overshoots a reference.
 
-The local manual lists Navigation.twist but does not define its linear/angular
-frames or an independent twist timestamp. Therefore V9 does not silently assume
-those frames. Default control remains fully pose-derived, with one shared estimate
-for all control and stability decisions.
+## Implemented modules
 
-After verifying both frames and that twist is co-timed with pose.header.stamp, set:
+| Files | Integrated behavior |
+|---|---|
+| `robot_state.h`, `state_estimator.h` | Unified position, quaternion, world velocity, body angular velocity, acceleration, timestamp, confidence and uncertainty; timestamp/outlier rejection; short-window regression and filtering. |
+| `dynamics_estimator.h` | Command-history-aligned estimates of effective mass, forward acceleration, directional braking and angular response; sample/confidence gates and bounded adaptation. |
+| `trajectory_generator.h`, `attitude_trajectory.h` | Asymmetric triangular/trapezoidal position and shortest-arc attitude references with acceleration, velocity and position/orientation samples. |
+| `synchronized_trajectory.h` | Common arrival time, sampled joint command-budget checks, feedback reserve, bounded duration extension and trajectory clearance checks. |
+| `position_controller.h`, `attitude_controller.h` | Acceleration feedforward plus feedback; smooth terminal gains; angular rate tracking with optional verified inertia or calibrated angular response. |
+| `wrench_allocator.h` | Weighted normalized force/torque projection, dynamic priorities for tracking lag and independent braking needs, followed by bounded non-emergency slew. |
+| `safety_supervisor.h`, `control_state_machine.h` | Separate linear/angular stopping decisions and latches; dwell and hold hysteresis; immediate recovery/emergency transitions. |
+| `terminal_controller.h`, `wrench_control.h` | Dynamic approach region, goal-specific terminal speed, hold/judge control and bounded tracking replans. Linear braking does not automatically clear angular tracking. |
+| `pose_candidates.h`, `pose_route.h`, `route_time_model.h` | Scoring-safe 3D/neighbor/roll candidates, bounded grouped DP with nominal-DP then greedy fallback, expected-time versus conservative reserves, clean-leg calibration. |
+| `flight_envelope.h` | Optional verified room/keep-out map, uncertainty margins, sampled trajectory checks and bounded visibility-graph detours. |
+| `judge_geometry.h` | V8's scorer geometry retained byte-for-byte; actual checkpoint API results remain authoritative. |
+| `telemetry.h`, mission node | Fixed-rate telemetry, startup milestones, state/trajectory/allocation/dynamics events, service and leg timings. |
 
-- `navigation_frames_verified=true`
-- `navigation_linear_frame=world` or `body`
-- `navigation_angular_frame=world` or `body`
+The state machine exposes INITIALIZE, ACCELERATE, CRUISE, BRAKE, APPROACH,
+HOLD, JUDGE, RECOVER and EMERGENCY. References and safety overrides are computed
+at each control update; dwell does not postpone emergency braking.
 
-`world` means exactly the frame of Navigation.pose. `body` vectors are rotated by
-the same sample's quaternion. There is no support for asynchronous twist data.
-Verified raw velocity is blended only if both innovations are within 0.06 m/s and
-0.15 rad/s. Default navigation weight is 0.65. Rejected measurements fall back to
-pose-derived velocity; no automatic frame inference is performed.
+## Trajectory and dynamics details
 
-### Angular inertia feedforward: disabled by default
+Initial measured linear/angular velocity is preserved in the reference using
+a bounded braking handoff, followed by an asymmetric rest-to-rest profile.
+This is a conservative measured-state connection, not a globally time-optimal
+nonzero-velocity trajectory solver. A new checkpoint or recovery regenerates
+the trajectory; sustained tracking lag permits at most two additional replans
+per target. Failed command-budget/clearance planning first requests bounded
+braking and retries; persistent infeasibility stops the mission.
 
-After verifying positive principal moments and that principal axes coincide with
-the body axes, set `body_principal_inertia_verified=true` and
-`body_principal_inertia=[Ixx,Iyy,Izz]` in kg m². Do not use this diagonal interface
-for a full inertia tensor with significant off-diagonal terms. Without these data,
-angular control still uses quaternion error, rate feedforward and rate damping.
+Forward acceleration begins at 0.025 m/s²; braking begins at 0.015 m/s².
+Directional braking cannot increase before at least 30 qualified observations.
+The bounded mean-minus-uncertainty estimate can decrease braking capability.
+Mass and acceleration use qualified samples, and angular response requires
+at least 40. These estimates use correlated closed-loop observations and
+heuristic uncertainty; they are not calibrated statistical safety guarantees.
+Force/torque response delays remain conservative configured priors (0.30 s),
+rather than being automatically identified from ambiguous closed-loop data.
+No automatic force or torque limit escalation is implemented.
 
-### Flight boundaries: disabled without a map
+Synchronization checks 49 samples against a normalized joint command budget
+with 15% reserve and extends duration if necessary. The allocator enforces
+`norm(force)/0.12 + norm(torque)/0.006 <= 1`. This is a conservative command
+model, not a verified physical fan allocation model or a continuous-time
+feasibility proof. Angular inertia is never fabricated: verified diagonal
+inertia is optional, otherwise rate feedback and qualified angular calibration
+are used. Position feedforward uses the bounded effective-mass estimate.
 
-Supply V8's `boundary_verified`, `boundary_frame`, `boundary_min`, `boundary_max`,
-`boundary_clearance`, and optional flattened `keepout_boxes` parameters only with
-verified permitted geometry. The generator's DS-coordinate SafeArea is not a
-navigation-frame physical flight map. See V8_NOTES.md for the box schema. V9 does
-not synthesize obstacle detours or guarantee collision avoidance without valid
-map and dynamics information.
+## Routing, judgement and deadlines
 
-## Web-run diagnostics
+Candidates include small offsets on all three axes, offsets toward neighboring
+poses, and ±2-degree camera-axis rolls. Filtering retains position/attitude
+scoring margins and space for tracking uncertainty. The nominal candidate is
+always retained. Candidate groups are capped at five, reduced to three for
+larger layouts, and to nominal-only above twelve ordinary checkpoints or when
+a verified obstacle map is active. Up to sixteen ordinary checkpoints plus
+the final goal are supported.
 
-- `V9_TELEMETRY`: fixed 4 Hz samples, including raw/estimated velocities, estimator
-  timestamp, desired position/velocity/acceleration, desired body angular velocity,
-  trajectory duration/elapsed time, wrench requests/commands and scaling,
-  safety-braking flag, fusion-use flag, navigation age and official scoring errors.
-- `V9_MODE`: timestamped state transitions and cumulative transition count. Compare
-  these events per simulation second, or compare the fixed-rate samples. V8's
-  change-triggered sample distribution is not directly comparable.
-- `V9_LEG`: expected duration, minimum allowed allocation, actual budget, future
-  expected time, full future reserve and reserve used after any relaxation.
-- `V9_CALIBRATION`: measured/expected time, learned scale and residual per motion class.
-- `V9_TIMING`: service and route-planning durations, to investigate the overhead
-  reported in the supplied V8 analysis.
-- `V9_AWARD`, `V9_SCORE_SUMMARY`, `V9_STARTUP`, `V9 control fault`: scoring and lifecycle.
+Each DP stage has a 0.35-second wall-time budget. The fallback route is feasible
+when returned, but is not promised to be globally optimal. Expected time drives
+route selection; uncertainty reserve drives deadline accounting. Recovery,
+detour, tracking-replan and judgement-retry legs are excluded from timing
+calibration. The final goal remains last and retains its stricter 0.03 m /
+1.2-second stability gate. A leg is refused when its available budget is below
+its expected duration plus a minimum margin; optimistic targets never relax
+scoring gates.
 
-The trajectory references are synchronized; actuator saturation, disturbances,
-safety braking and reference limiting can prevent actual movement from finishing
-synchronously. Trapezoidal acceleration is piecewise constant, not jerk-limited;
-command slew limiting reduces noncritical changes. Physical applied wrench is not
-measured by these logs. Uncertainty reserves are engineering estimates, not deadline
-proofs. Pose differentiation/filtering still introduces delay and noise.
+Before judgement, fresh estimated velocity and uncertainty are checked along
+with position/centering/roll limits at the current pose and predicted poses
+0.5 and 1.0 seconds ahead. Prediction assumes constant measured velocities;
+continuous monitoring remains active while awaiting the result. A breached
+margin corrects to the nominal pose. Accepted lower-band or unreported-band
+results are recorded without attempting an unsupported upgrade/rejudge.
+Ambiguous timed-out judgement outcomes halt rather than retrying blindly.
 
-No local build, unit tests or simulator run was performed, per the existing user
-instruction. Source review, XML parsing, source/archive comparison and immutable
-V8 backup checks are the only completed validation. All runtime claims require
-web testing; retain the V8 package as fallback.
+## Configuration and telemetry
 
-## Files and rollback
+The launch file loads `config/controller.yaml`, `dynamics.yaml`,
+`trajectory.yaml` and `safety.yaml`. Navigation-twist fusion is disabled by
+default: enable it only with verified world/body frames and co-timing with
+pose timestamps. Pose derivatives remain available without guessing twist
+frames. Boundary protection is disabled until a verified navigation-frame map
+is supplied; checkpoint-generator SafeArea coordinates are not treated as a
+physical flight map. Detours use up to twelve keep-out boxes and corner
+visibility paths; failure to find one is not proof that no geometric path exists.
 
-Upload `users/kibo_v9.tar.gz` to the web simulator. It preserves the standard
-`catkin_ws/src` archive structure and the API/message packages unchanged.
+`V9_INIT_01` through `V9_INIT_12` identify node startup, valid configuration,
+clock, controller-ownership configuration, wrench connection, navigation,
+estimator readiness, service readiness, mission start, checkpoint parsing,
+route readiness and first checkpoint trajectory. Ownership is checked through
+`ctl_only=false`, not certified by an independent publisher-exclusivity probe.
 
-Original V8: `users/kibo_v8.tar.gz` (unchanged).
-Complete V8 source: `users/version_backups/v8/catkin_ws/src`.
-Backup manifest: `users/version_backups/v8/SHA256.json`.
-Restore the complete V8 archive/source tree, including headers and launch files,
-rather than copying only its main C++ source into V9.
+`V9_TELEMETRY` runs at approximately 4 Hz in simulation time and records measured
+and reference states, force feedforward/feedback, requested/allocated wrench,
+allocation fractions, braking state, uncertainty, dynamics, scoring errors,
+trajectory timing and navigation freshness. State transitions, trajectory
+changes, allocation changes, dynamics updates, services and route/leg timing
+have separate log records.
+
+## Verification status
+
+No build, unit test or simulator test was run, as requested. Only source review,
+configuration/package structure checks, archive content comparison and V8/API
+preservation checks were performed. Completion time, scoring, stability and
+platform compatibility still require the user's web-simulator run. Sub-150-second
+completion is an experimental target, not a measured or guaranteed result.

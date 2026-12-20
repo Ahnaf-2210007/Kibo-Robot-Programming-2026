@@ -1,0 +1,9 @@
+normal_target_time: 150.0
+hard_target_time: 185.0
+mission_time_limit: 300.0
+finish_margin: 2.0
+move_timeout: 75.0
+judge_timeout: 8.0
+settle_timeout: 6.0
+edge_overhead: 1.0
+enable_pose_offsets: true
