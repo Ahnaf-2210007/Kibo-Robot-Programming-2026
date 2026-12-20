@@ -1,3 +1,24 @@
+# C++ V9 — package 0.9.0
+
+The default node and launch are V9. See `V9_NOTES.md` in the package root.
+The complete original V8 source tree is preserved at
+`users/version_backups/v8/catkin_ws/src`, with a SHA-256 manifest in its parent
+backup directory. `users/kibo_v8.tar.gz` remains byte-for-byte unchanged.
+Use that complete archive for rollback; do not combine V8 code with V9 headers.
+
+---
+
+# C++ V8 — package 0.8.0
+
+The default source and launch are V8. Read `V8_NOTES.md` at the package root.
+The complete unchanged V7 workspace source is at
+`users/version_backups/v7/catkin_ws/src` in the repository. The original
+`users/kibo_v7.tar.gz` is unchanged. Its source hashes and archive hash are recorded
+in `users/version_backups/v7/SHA256.json`. Restore/upload that complete package
+for V7; do not mix V7 source with V8 headers.
+
+---
+
 # C++ V7 — package 0.7.0
 
 V7 implements direct body-frame `/ctl/wrench` feedback. The launch file disables

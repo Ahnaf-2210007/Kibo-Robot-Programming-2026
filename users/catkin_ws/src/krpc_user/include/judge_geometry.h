@@ -3,6 +3,7 @@
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
+#include <tf/transform_datatypes.h>
 
 namespace judge_geometry {
 using Vector = std::array<double,3>;
@@ -20,7 +21,7 @@ inline double twist(Quaternion q, const Vector& axis) {
     if (q[3]<0) for (double& v:q) v=-v;
     return 2*std::atan2(q[0]*axis[0]+q[1]*axis[1]+q[2]*axis[2],q[3])*180/std::acos(-1.0);
 }
-struct Angles { double centering; double roll; };
+struct Angles { double centering; double roll; double projected_roll; double conditioning; };
 inline Angles evaluate(const Vector& position, const Quaternion& orientation,
                        const Vector& marker, const Quaternion& target) {
     Vector axis;
@@ -37,6 +38,25 @@ inline Angles evaluate(const Vector& position, const Quaternion& orientation,
     const double centering=std::acos(std::max(-1.0,std::min(1.0,dot)))*180/std::acos(-1.0);
     const double difference=twist(q,axis)-twist(target,axis);
     const double roll=std::abs(std::remainder(difference,360.0));
-    return {centering,roll};
+    const auto t=normalize(target);
+    const double qa=q[0]*axis[0]+q[1]*axis[1]+q[2]*axis[2];
+    const double ta=t[0]*axis[0]+t[1]*axis[1]+t[2]*axis[2];
+    const double conditioning=std::min(std::hypot(qa,q[3]),std::hypot(ta,t[3]));
+    const tf::Vector3 view(axis[0],axis[1],axis[2]);
+    const tf::Quaternion actual(q[0],q[1],q[2],q[3]), desired(t[0],t[1],t[2],t[3]);
+    double best=-1, projected=180;
+    for (const auto& basis : {tf::Vector3(0,1,0),tf::Vector3(0,0,1)}) {
+        auto a=tf::quatRotate(actual,basis), b=tf::quatRotate(desired,basis);
+        a-=view*a.dot(view); b-=view*b.dot(view);
+        const double quality=std::min(a.length(),b.length());
+        if (quality>best && quality>1e-8) {
+            best=quality;
+            a.normalize(); b.normalize();
+            projected=std::abs(std::atan2(view.dot(b.cross(a)),std::max(-1.0,std::min(1.0,b.dot(a)))))*180/std::acos(-1.0);
+        }
+    }
+    // Keep the official judge's absolute-twist result authoritative. The
+    // projected result diagnoses ill-conditioning; it must not replace scoring.
+    return {centering,roll,projected,conditioning};
 }
 }

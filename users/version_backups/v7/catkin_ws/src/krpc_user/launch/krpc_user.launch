@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<launch>
+
+  <arg name="checkpoint_source_path" default="/tmp/share/logs/latest/cheat_sheet.json" />
+  <arg name="team_user_script" default="user_template_node" />
+
+  <!-- V7 is built from src/user_template_node.cpp. -->
+
+  <group ns="platform_launch">
+    <!--
+      If value set to false, the target nodes will be terminated when user logic is started.
+    -->
+    <param name="sensor_fusion" value="true" />
+    <param name="slam_wrapper" value="true" />
+    <param name="ctl_only" value="false" />
+    <param name="fsm" value="true" />
+
+    <!--
+      If you want to start up camera_left and camera_right,
+      you need to stop (set false) slam_wrapper.
+    -->
+    <param name="camera_left" value="false" />
+    <param name="camera_right" value="false" />
+  </group>
+
+  <node name="krpc_api_node" pkg="krpc_api_server" type="krpc_api_node.py" output="screen" launch-prefix="python3">
+    <param name="checkpoint_source_path" value="$(arg checkpoint_source_path)" />
+  </node>
+
+  <node name="krpc_user" pkg="krpc_user" type="$(arg team_user_script)" output="screen">
+    <param name="mission_target_time" value="240.0" />
+    <param name="mission_time_limit" value="300.0" />
+    <param name="finish_margin" value="2.0" />
+    <param name="wrench_max_force" value="0.12" />
+    <param name="wrench_max_torque" value="0.006" />
+    <param name="wrench_max_speed" value="0.18" />
+    <param name="wrench_max_rate" value="0.35" />
+    <param name="wrench_braking_acceleration" value="0.025" />
+    <param name="wrench_angular_braking" value="0.12" />
+  </node>
+</launch>

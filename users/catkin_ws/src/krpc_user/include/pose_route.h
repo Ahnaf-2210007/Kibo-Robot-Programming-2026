@@ -14,7 +14,7 @@ inline std::vector<int> bestPoseRoute(const std::vector<int>& group, int groups,
         throw std::invalid_argument("Invalid route dimensions");
     for (const auto& row : cost) {
         if (row.size()!=cost.size()) throw std::invalid_argument("Invalid route matrix");
-        for (double c : row) if (!std::isfinite(c) || c<0) throw std::invalid_argument("Invalid edge cost");
+        for (double c : row) if (std::isnan(c) || c<0) throw std::invalid_argument("Invalid edge cost");
     }
     std::vector<int> sizes(groups);
     for (int g : group) {
@@ -38,7 +38,7 @@ inline std::vector<int> bestPoseRoute(const std::vector<int>& group, int groups,
         }
         return memo[index]=best;
     };
-    solve(0,poses);
+    if (!std::isfinite(solve(0,poses))) throw std::runtime_error("No feasible checkpoint route within configured boundaries");
     std::vector<int> route;
     int from=poses, visited=0;
     while (visited!=full) {
