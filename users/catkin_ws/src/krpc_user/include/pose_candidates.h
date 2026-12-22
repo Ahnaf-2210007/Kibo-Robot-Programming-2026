@@ -11,3 +11,5 @@ inline std::vector<geometry_msgs::Pose> generate(const geometry_msgs::Pose& nomi
     for(int sign:{-1,1}){auto p=nominal;tf::Quaternion q;tf::quaternionMsgToTF(p.orientation,q);q=q*tf::Quaternion(tf::Vector3(1,0,0),sign*std::acos(-1.0)/90);tf::quaternionTFToMsg(q,p.orientation);out.push_back(p);}
     return out;
 }
+
+} // namespace pose_candidates

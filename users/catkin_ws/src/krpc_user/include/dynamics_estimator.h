@@ -14,7 +14,7 @@ class DynamicsEstimator {
 public:
     void record(double t,const tf::Vector3& force_world,const tf::Vector3& torque_body,bool eligible){commands_.push_back({t,force_world,torque_body,eligible});while(commands_.size()>300)commands_.pop_front();}
     void update(const RobotState& s,const Config& c){
-        if(!s.valid||s.confidence<0.80||s.timestamp-last_<0.10)return;last_=s.timestamp;
+        if(!c.adaptive_braking||!s.valid||s.confidence<0.80||s.timestamp-last_<0.10)return;last_=s.timestamp;
         // Align to command history using fixed conservative response + estimator delay.
         // No unidentifiable delay is automatically learned from closed-loop data.
         const double wanted=s.timestamp-c.delay-0.5*c.estimator_window-c.estimator_filter;
@@ -45,6 +45,7 @@ public:
     DynamicsModel model(const tf::Vector3& direction_body,const Config& c)const{
         DynamicsModel m;m.effective_mass=c.mass;m.acceleration=c.acceleration;m.braking_acceleration=c.braking;m.safe_braking=c.braking;
         m.angular_acceleration=c.angular_acceleration;m.angular_braking=c.angular_braking;m.force_response_delay=c.delay;m.torque_response_delay=c.delay;
+        if(!c.adaptive_braking)return m;
         const auto& b=brakes_[direction(direction_body)];
         m.braking_samples=b.n;m.acceleration_samples=accelerations_.n;m.angular_samples=angular_.n;
         m.braking_sigma=b.n>1?b.sigma():0;m.confidence=std::min(1.0,b.n/40.0);

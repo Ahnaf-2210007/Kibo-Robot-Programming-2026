@@ -1,8 +1,8 @@
 #pragma once
 #include "robot_state.h"
 namespace wrench_control {
-enum class Mode {Initialize,Accelerate,Cruise,Brake,Approach,Hold,Judge,Recover,Emergency};
-inline const char* modeName(Mode m){switch(m){case Mode::Initialize:return "INITIALIZE";case Mode::Accelerate:return "ACCELERATE";case Mode::Cruise:return "CRUISE";case Mode::Brake:return "BRAKE";case Mode::Approach:return "APPROACH";case Mode::Hold:return "HOLD";case Mode::Judge:return "JUDGE";case Mode::Recover:return "RECOVER";default:return "EMERGENCY";}}
+enum class Mode {Initialize,Accelerate,Cruise,Brake,Approach,Capture,Hold,Judge,Recover,Emergency};
+inline const char* modeName(Mode m){switch(m){case Mode::Initialize:return "INITIALIZE";case Mode::Accelerate:return "ACCELERATE";case Mode::Cruise:return "CRUISE";case Mode::Brake:return "BRAKE";case Mode::Approach:return "APPROACH";case Mode::Capture:return "CAPTURE";case Mode::Hold:return "HOLD";case Mode::Judge:return "JUDGE";case Mode::Recover:return "RECOVER";default:return "EMERGENCY";}}
 class StateMachine {
     Mode mode_=Mode::Initialize;double since_=-1;unsigned count_=0;const char* reason_="startup";
 public:

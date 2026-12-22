@@ -18,3 +18,21 @@ stable_duration: 0.4
 goal_position_tolerance: 0.03
 goal_stable_duration: 1.2
 level3_margin_factor: 0.7
+
+# Dedicated fixed-reference terminal PD; gains require web-simulator validation.
+wrench_hold_position_gain: 0.10
+wrench_hold_velocity_gain: 0.65
+wrench_hold_attitude_gain: 0.40
+wrench_hold_rate_gain: 0.024
+
+# V12 terminal capture; independently switchable.
+enable_fast_capture: true
+enable_unified_braking: true
+enable_rotation_coordination: true
+capture_distance_gain: 0.70
+capture_stall_gain: 1.0
+capture_max_speed: 0.030
+capture_stall_speed: 0.040
+capture_velocity_gain: 1.0
+capture_max_force: 0.065
+capture_stall_force: 0.075

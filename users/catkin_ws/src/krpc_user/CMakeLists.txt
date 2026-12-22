@@ -225,3 +225,13 @@ install(TARGETS user_template_node user_template_node_v1
 # catkin_add_nosetests(test)
 
 install(DIRECTORY launch config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+
+# Tests use the real ROS tf headers in catkin; the standalone adapter is never
+# included by production targets.
+if(CATKIN_ENABLE_TESTING)
+  foreach(test_name judge_geometry route_planner pose_route control_regression stabilization predictive_braking v13_integration v14_regression)
+    add_executable(${test_name}_test tests/${test_name}_test.cpp)
+    target_link_libraries(${test_name}_test ${catkin_LIBRARIES})
+    add_test(NAME ${test_name}_test COMMAND ${test_name}_test)
+  endforeach()
+endif()

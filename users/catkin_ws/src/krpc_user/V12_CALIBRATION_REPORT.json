@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "verified": false,
+  "source_runs": [
+    "/Users/mahi/Ahnaf/KIBO-2027/library-read-7fqw4ril/kibo_v12_reviewed.tar.gz_1_20261221200432__results.zip"
+  ],
+  "validation_runs": [],
+  "profile_supported": false,
+  "limitations": [
+    "Effective delay includes estimator lag.",
+    "A fit does not establish official speed limits or physical boundaries.",
+    "Directional braking coverage and independent run validation require review."
+  ],
+  "status": "diagnostic_fit",
+  "force_gain": 0.27376994996557225,
+  "effective_mass_kg": 3.652701840087834,
+  "damping": 0.005821261057895523,
+  "disturbance": [
+    -0.002080374867191914,
+    -0.00268191865891498,
+    -0.002339155442689724
+  ],
+  "effective_delay_seconds": 0.15000000000000002,
+  "held_out_velocity_rmse": 0.0026848023897287445,
+  "training_equations": 735,
+  "held_out_equations": 393,
+  "independent_velocity_rmse": null,
+  "braking_groups_diagnostic": {
+    "0+/low_torque": {
+      "samples": 100,
+      "lower_decile": 0.005164739182477362
+    },
+    "2-/low_torque": {
+      "samples": 10,
+      "lower_decile": -0.0011530783721245524
+    },
+    "2-/high_torque": {
+      "samples": 3,
+      "lower_decile": 0.0020859391087417216
+    },
+    "0-/low_torque": {
+      "samples": 105,
+      "lower_decile": 0.0026960047471880047
+    },
+    "0-/high_torque": {
+      "samples": 1,
+      "lower_decile": -0.007690625510390447
+    }
+  }
+}

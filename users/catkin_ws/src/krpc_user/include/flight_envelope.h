@@ -50,6 +50,13 @@ public:
         }
         return true;
     }
+    double freeDistance(const tf::Vector3& start,const tf::Vector3& axis,double maximum)const{
+        if(!enabled)return maximum;
+        if(!inside(start))return 0;
+        double lo=0,hi=maximum;
+        for(int i=0;i<32;++i){double mid=(lo+hi)/2;if(segmentFree(start,start+axis*mid))lo=mid;else hi=mid;}
+        return lo;
+    }
     std::vector<tf::Vector3> path(const tf::Vector3& start,const tf::Vector3& finish) const {
         if(segmentFree(start,finish))return {finish};
         if(!inside(start)||!inside(finish)||obstacles.size()>12)return {};

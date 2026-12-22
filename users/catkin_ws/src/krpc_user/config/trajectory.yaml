@@ -1,5 +1,5 @@
-normal_target_time: 150.0
-hard_target_time: 185.0
+normal_target_time: 160.0
+hard_target_time: 160.0
 mission_time_limit: 300.0
 finish_margin: 2.0
 move_timeout: 75.0
@@ -7,3 +7,10 @@ judge_timeout: 8.0
 settle_timeout: 6.0
 edge_overhead: 1.0
 enable_pose_offsets: true
+# Wall-clock safety limits are independent of the 300-second simulation deadline.
+server_timeout: 60.0
+service_timeout: 15.0
+startup_timeout_wall: 120.0
+mission_timeout_wall: 1800.0
+clock_stall_timeout_wall: 30.0
+navigation_timeout_wall: 10.0

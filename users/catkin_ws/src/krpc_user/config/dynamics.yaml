@@ -4,9 +4,9 @@ wrench_braking_acceleration: 0.015
 wrench_angular_acceleration: 0.08
 wrench_angular_braking: 0.08
 wrench_braking_delay: 0.30
-adaptive_braking: true
-estimator_window: 0.12
-estimator_filter: 0.08
+adaptive_braking: false
+estimator_window: 0.18
+estimator_filter: 0.10
 # Enable fusion only after verifying BOTH frames and association to pose timestamps.
 navigation_twist_verified: false
 navigation_twist_cotimed: false
@@ -15,3 +15,25 @@ navigation_angular_frame: ""
 # Diagonal inertia must be supplied from a verified source before enabling.
 inertia_verified: false
 inertia_diagonal: [0.0, 0.0, 0.0]
+
+# Requested profile remains gated by numeric calibration and verified map.
+enable_calibration_stream: true
+maximum_requested_profile: balanced
+calibration:
+  schema_version: 1
+  verified: false
+  command_limits_verified: false
+  combined_wrench_verified: false
+  sample_count: 0
+  validation_sample_count: 0
+  effective_mass: 0.0
+  mass_uncertainty: 0.0
+  acceleration_supported: 0.0
+  braking_lower_bound: 0.0
+  speed_supported: 0.0
+  response_delay_upper_bound: 0.0
+  validation_error: 1.0
+  source_run: ""
+  validation_run: ""
+  directional_braking_bounds: []
+  directional_sample_counts: []

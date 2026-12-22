@@ -1,4 +1,5 @@
 #include <ros/ros.h>
+#include <cstdio>
 #include <actionlib/client/simple_action_client.h>
 #include <platform_msgs/UserLogic.h>
 #include <platform_msgs/StopProcessingUserNode.h>
@@ -6,6 +7,9 @@
 #include <geometry_msgs/WrenchStamped.h>
 #include <tf/transform_datatypes.h>
 #include "../include/wrench_control.h"
+#include "../include/mission_budget.h"
+#include "../include/calibrated_dynamics.h"
+#include "../include/checkpoint_qualification.h"
 #include "../include/flight_envelope.h"
 #include <regex>
 #include <iomanip>
@@ -45,11 +49,11 @@ class UserTemplate {
 public:
     explicit UserTemplate(ros::NodeHandle& nh) : nh_(nh),
         checkpoint_("/event/checkpoint_passed", true) {
-        ROS_INFO("V9_INIT_01 NODE_STARTED");
+        ROS_INFO("V14_INIT_01 NODE_STARTED build=v14_momentum_20261222");
         start_service_ = nh_.serviceClient<krpc_ib2_msgs::MissionStart>("/event/mission_start");
         finish_service_ = nh_.serviceClient<krpc_ib2_msgs::MissionFinished>("/event/mission_finished");
         checkpoints_service_ = nh_.serviceClient<krpc_ib2_msgs::CheckPoints>("/mission/get_checkpoints");
-        nh_.param("server_timeout", server_timeout_, 15.0);
+        nh_.param("server_timeout", server_timeout_, 60.0);
         nh_.param("service_timeout", service_timeout_, 15.0);
         nh_.param("move_timeout", move_timeout_, 75.0);
         nh_.param("judge_timeout", judge_timeout_, 8.0);
@@ -60,6 +64,10 @@ public:
         nh_.param("edge_overhead", edge_overhead_, 1.0);
         nh_.param("normal_target_time", target_time_, 150.0);
         nh_.param("hard_target_time", hard_target_time_, 185.0);
+        nh_.param("startup_timeout_wall", startup_timeout_wall_, 120.0);
+        nh_.param("mission_timeout_wall", mission_timeout_wall_, 1800.0);
+        nh_.param("clock_stall_timeout_wall", clock_stall_timeout_wall_, 30.0);
+        nh_.param("navigation_timeout_wall", navigation_timeout_wall_, 10.0);
         configureWrench();
         nh_.param("position_tolerance", position_tolerance_, 0.04);
         nh_.param("angle_tolerance", angle_tolerance_, 0.12);
@@ -81,24 +89,49 @@ public:
         if (finish_margin_ >= mission_limit_ || stable_duration_ > settle_timeout_)
             throw std::runtime_error("Invalid deadline or settling configuration");
         navigation_sub_ = nh_.subscribe("/sensor_fusion/navigation", 1, &UserTemplate::navigationCallback, this);
-        for (double value : {server_timeout_, service_timeout_, move_timeout_, judge_timeout_})
+        for (double value : {server_timeout_, service_timeout_, move_timeout_, judge_timeout_,startup_timeout_wall_,mission_timeout_wall_,clock_stall_timeout_wall_,navigation_timeout_wall_})
             if (!std::isfinite(value) || value <= 0) throw std::runtime_error("Timeout parameters must be finite and positive");
         start_sub_ = nh_.subscribe("/ib2_user/start", 1, &UserTemplate::startCallback, this);
         stop_service_ = nh_.advertiseService("/ib2_user/stop", &UserTemplate::stopProcessing, this);
-        ROS_INFO("V9_INIT_02 CONFIG_VALID");
+        ROS_INFO("V14_INIT_02 CONFIG_VALID");
         ros::param::set("/ib2_user/ready", true);
-        ROS_INFO("C++ V9 ready: direct body wrench, target %.1fs, deadline %.1fs", target_time_, mission_limit_);
+        ROS_INFO("C++ V14 ready: direct body wrench, target %.1fs, deadline %.1fs", target_time_, mission_limit_);
     }
 
     void run() {
         ros::AsyncSpinner spinner(3);
-        spinner.start();
         control_thread_ = std::thread(&UserTemplate::controlLoop, this);
-        ros::waitForShutdown();
-        stopped_ = true;
+        spinner.start();
+        const auto waiting_since=ros::WallTime::now();
+        double last_heartbeat=-1;
+        while(ros::ok()&&!mission_done_&&!stopped_){
+            const double wall=ros::WallTime::now().toSec();
+            const double began=mission_wall_started_.load();
+            if((began>0&&wall-began>mission_timeout_wall_)||
+               (!started_&&(ros::WallTime::now()-waiting_since).toSec()>startup_timeout_wall_)){
+                ROS_ERROR("V14_WATCHDOG wall-time limit reached; ending run with incomplete status");
+                stopped_=true;break;
+            }
+            if(wall-last_heartbeat>=10){
+                ROS_INFO("V14_HEARTBEAT started=%d done=%d wall_elapsed=%.1f simulation_elapsed=%.1f navigation_ready=%d",
+                    static_cast<int>(started_.load()),static_cast<int>(mission_done_.load()),began>0?wall-began:0,
+                    mission_started_.load()>0?ros::Time::now().toSec()-mission_started_.load():0,static_cast<int>(navigation_ready_.load()));
+                last_heartbeat=wall;
+            }
+            ros::WallDuration(0.05).sleep();
+        }
+        // Finish re-evaluates the goal over a hold window. Keep feedback active.
+        if(goal_hold_ready_&&!stopped_&&ros::ok()){finishing_goal_=true;notifyMissionEnded();finishing_goal_=false;}
+        stopped_=true;
         cancelActions();
-        control_exit_ = true;
-        if (control_thread_.joinable()) control_thread_.join();
+        const auto brake_until=ros::WallTime::now()+ros::WallDuration(12.1);
+        while(ros::ok()&&!emergency_done_&&ros::WallTime::now()<brake_until)ros::WallDuration(0.02).sleep();
+        disableWrench();
+        if(started_&&ros::ok())notifyMissionEnded();
+        control_exit_=true;
+        if(control_thread_.joinable())control_thread_.join();
+        ros::param::set("/ib2_user/ready",false);
+        ros::shutdown();
         spinner.stop();
     }
 
@@ -108,7 +141,11 @@ private:
     ros::ServiceServer stop_service_;
     actionlib::SimpleActionClient<krpc_ib2_msgs::CheckpointPassedAction> checkpoint_;
     ros::ServiceClient start_service_, finish_service_, checkpoints_service_;
-    std::atomic<bool> started_{false}, stopped_{false};
+    std::atomic<bool> started_{false}, stopped_{false}, finishing_goal_{false};
+    std::atomic<bool> goal_hold_ready_{false};
+    std::atomic<bool> mission_done_{false}, mission_complete_{false}, finish_attempted_{false};
+    std::atomic<double> mission_wall_started_{0.0};
+    double startup_timeout_wall_=120,mission_timeout_wall_=1800,clock_stall_timeout_wall_=30,navigation_timeout_wall_=10;
     std::mutex action_mutex_;
     bool judging_ = false;
     double server_timeout_, service_timeout_, move_timeout_, judge_timeout_;
@@ -124,6 +161,8 @@ private:
     std::atomic<double> mission_started_{0.0};
     wrench_control::RouteTimeModel route_time_;
     double pending_reserve_=0.0, pending_expected_=0.0, leg_deadline_=0.0;
+    double motion_deadline_=0,capture_deadline_=0,judge_expected_=1.5,judge_latency_=1.0;
+    bool leg_started_=false;
     bool enable_pose_offsets_=false, all_level3_=true;
     std::map<int,int> awarded_bands_;
     flight_envelope::Envelope envelope_;
@@ -135,6 +174,7 @@ private:
     CheckpointTarget control_target_;
     double navigation_sim_received_ = 0.0;
     wrench_control::Config control_config_;
+    double telemetry_period_=0.25;
     wrench_control::Controller controller_;
     ros::Publisher wrench_pub_;
     std::thread control_thread_;
@@ -151,7 +191,9 @@ private:
     void configureWrench() {
         bool builtin=true;
         ros::param::get("/platform_launch/ctl_only",builtin);
-        if (builtin) throw std::runtime_error("V9 requires platform_launch/ctl_only=false");
+        if (builtin) throw std::runtime_error("V14 requires platform_launch/ctl_only=false");
+        bool calibration_stream=false;nh_.param("enable_calibration_stream",calibration_stream,false);
+        telemetry_period_=calibration_stream?.10:.25;
         nh_.param("wrench_mass",control_config_.mass,3.216);
         nh_.param("wrench_max_force",control_config_.force,0.12);
         nh_.param("wrench_max_torque",control_config_.torque,0.006);
@@ -163,6 +205,10 @@ private:
         nh_.param("wrench_velocity_gain",control_config_.velocity_gain,1.6);
         nh_.param("wrench_attitude_gain",control_config_.attitude_gain,1.2);
         nh_.param("wrench_rate_gain",control_config_.rate_gain,0.04);
+        nh_.param("wrench_hold_position_gain",control_config_.hold_position_gain,0.10);
+        nh_.param("wrench_hold_velocity_gain",control_config_.hold_velocity_gain,0.65);
+        nh_.param("wrench_hold_attitude_gain",control_config_.hold_attitude_gain,0.40);
+        nh_.param("wrench_hold_rate_gain",control_config_.hold_rate_gain,0.024);
         nh_.param("wrench_braking_delay",control_config_.delay,0.30);
         nh_.param("wrench_stopping_margin",control_config_.stop_margin,0.04);
         nh_.param("wrench_approach_speed",control_config_.approach_speed,0.06);
@@ -170,10 +216,10 @@ private:
         nh_.param("wrench_acceleration",control_config_.acceleration,0.025);
         nh_.param("wrench_angular_acceleration",control_config_.angular_acceleration,0.08);
         nh_.param("state_min_dwell",control_config_.min_dwell,0.45);
-        nh_.param("estimator_window",control_config_.estimator_window,0.12);
-        nh_.param("estimator_filter",control_config_.estimator_filter,0.08);
+        nh_.param("estimator_window",control_config_.estimator_window,0.18);
+        nh_.param("estimator_filter",control_config_.estimator_filter,0.10);
         nh_.param("navigation_twist_verified",control_config_.navigation_verified,false);
-        nh_.param("adaptive_braking",control_config_.adaptive_braking,true);
+        nh_.param("adaptive_braking",control_config_.adaptive_braking,false);
         nh_.param("inertia_verified",control_config_.inertia_verified,false);
         if(control_config_.navigation_verified){
             bool timestamps=false;nh_.param("navigation_twist_cotimed",timestamps,false);
@@ -189,10 +235,49 @@ private:
         nh_.param("enable_pose_offsets",enable_pose_offsets_,true);
         nh_.param("boundary_verified",envelope_.enabled,false);
         nh_.param("boundary_clearance",envelope_.clearance,0.12);
+        nh_.param("enable_fast_capture",control_config_.fast_capture,true);
+        nh_.param("enable_unified_braking",control_config_.unified_braking,true);
+        nh_.param("enable_rotation_coordination",control_config_.rotation_coordination,true);
+        nh_.param("capture_distance_gain",control_config_.capture_gain,.70);
+        nh_.param("capture_stall_gain",control_config_.capture_stall_gain,1.0);
+        nh_.param("capture_max_speed",control_config_.capture_speed,.030);
+        nh_.param("capture_stall_speed",control_config_.capture_stall_speed,.040);
+        nh_.param("capture_velocity_gain",control_config_.capture_velocity_gain,1.0);
+        nh_.param("capture_max_force",control_config_.capture_force,.065);
+        nh_.param("capture_stall_force",control_config_.capture_stall_force,.075);
+        wrench_control::Calibration cal;
+        nh_.param("calibration/schema_version",cal.schema,0);
+        nh_.param("calibration/verified",cal.verified,false);
+        nh_.param("calibration/command_limits_verified",cal.limits_verified,false);
+        nh_.param("calibration/combined_wrench_verified",cal.wrench_verified,false);
+        nh_.param("calibration/sample_count",cal.samples,0);
+        nh_.param("calibration/validation_sample_count",cal.validation_samples,0);
+        nh_.param("calibration/effective_mass",cal.mass,0.0);
+        nh_.param("calibration/mass_uncertainty",cal.mass_uncertainty,0.0);
+        nh_.param("calibration/acceleration_supported",cal.acceleration,0.0);
+        nh_.param("calibration/braking_lower_bound",cal.braking,0.0);
+        nh_.param("calibration/speed_supported",cal.speed,0.0);
+        nh_.param("calibration/response_delay_upper_bound",cal.delay,0.0);
+        nh_.param("calibration/validation_error",cal.error,1.0);
+        nh_.param<std::string>("calibration/source_run",cal.source,"");
+        nh_.param<std::string>("calibration/validation_run",cal.validation,"");
+        nh_.getParam("calibration/directional_braking_bounds",cal.directional_braking);
+        nh_.getParam("calibration/directional_sample_counts",cal.directional_samples);
+        std::string profile;nh_.param<std::string>("maximum_requested_profile",profile,"balanced");
+        if(profile!="conservative"&&profile!="balanced"&&profile!="fast")throw std::runtime_error("Invalid profile");
+        control_config_.profile_verified=cal.valid()&&envelope_.enabled;
+        control_config_.boundary_verified=envelope_.enabled;
+        if(control_config_.profile_verified&&profile!="conservative"){
+            control_config_.mass=cal.mass+cal.mass_uncertainty;
+            control_config_.speed=std::min(profile=="fast"?.22:.20,cal.speed);
+            control_config_.acceleration=std::min(profile=="fast"?.030:.028,cal.acceleration);
+            control_config_.braking=std::min(profile=="fast"?.025:.020,cal.braking);
+            control_config_.delay=cal.delay;
+        }else ROS_WARN("V14 conservative profile: calibration or physical map not validated");
         control_config_.validate();
         // Retain the established command caps; planning never raises them.
-        if (control_config_.force>0.12 || control_config_.torque>0.006 || control_config_.speed>0.18 || control_config_.rate>0.35)
-            throw std::runtime_error("V9 caps must not exceed the V7 baseline");
+        if (control_config_.force>0.12 || control_config_.torque>0.006 || control_config_.speed>(control_config_.profile_verified?.22:.18) || control_config_.rate>0.35)
+            throw std::runtime_error("V14 caps must not exceed the V7 baseline");
         if (!std::isfinite(target_time_) || target_time_<=0 || target_time_>mission_limit_ ||
             !std::isfinite(hard_target_time_) || hard_target_time_<=0 || hard_target_time_>mission_limit_ || mission_limit_>300)
             throw std::runtime_error("Invalid target time");
@@ -214,7 +299,7 @@ private:
                 flight_envelope::Envelope::validate(box);
                 envelope_.obstacles.push_back(box);
             }
-        } else ROS_WARN("V9 boundary map not supplied: physical boundary/obstacle protection is inactive");
+        } else ROS_WARN("V14 boundary map not supplied: physical boundary/obstacle protection is inactive");
         wrench_pub_=nh_.advertise<geometry_msgs::WrenchStamped>("/ctl/wrench",1,false);
     }
 
@@ -236,7 +321,7 @@ private:
         const double braking_time=std::min(8.0,std::max(2.0,std::max(controller_.velocity().length()/control_config_.braking,controller_.angularVelocity().length()/control_config_.angular_braking)+control_config_.delay));
         emergency_sim_end_=std::min(now+braking_time,hard);
         emergency_wall_end_=ros::WallTime::now().toSec()+12.0;
-        ROS_WARN("V9 controlled stop requested; braking only while fresh feedback is available");
+        ROS_WARN("V14 controlled stop requested; braking only while fresh feedback is available");
     }
     void requestEmergency() {
         std::lock_guard<std::mutex> lock(control_mutex_);
@@ -283,9 +368,27 @@ private:
                     const wrench_control::Output& out,double age,bool boundary_brake) {
         std::ostringstream log;
         log<<std::fixed<<std::setprecision(6);
-        log<<"V9_TELEMETRY {\"simulation_time\":"<<ros::Time::now().toSec()
+        log<<"V14_TELEMETRY {\"simulation_time\":"<<ros::Time::now().toSec()
            <<",\"checkpoint_id\":"<<(control_has_target_?control_target_.checkpoint_id:-1)
            <<",\"control_mode\":\""<<wrench_control::modeName(out.mode)<<"\""
+           <<",\"motion_profile\":\""<<out.profile<<"\""
+           <<",\"active_speed_limit\":"<<out.active_speed<<",\"active_acceleration\":"<<out.active_acceleration
+           <<",\"active_braking\":"<<out.active_braking
+           <<",\"physical_deceleration\":"<<(controller_.state().acceleration_world.dot(controller_.velocity())<0)
+           <<",\"linear_arrival_estimate\":"<<out.linear_arrival<<",\"angular_arrival_estimate\":"<<out.angular_arrival
+           <<",\"target_xyz\":"<<jsonVector(target_position_)
+           <<",\"signed_along_path_error\":"<<out.signed_error
+           <<",\"force_along_target\":"<<out.along_force
+           <<",\"linear_power\":"<<out.linear_power
+           <<",\"capture_active\":"<<out.capturing
+           <<",\"capture_stalled\":"<<out.capture_stalled
+           <<",\"capture_integral_world\":"<<jsonVector(out.capture_integral)
+           <<",\"leg_duration\":"<<out.leg_duration
+           <<",\"navigation_stamp\":"<<controller_.state().timestamp
+           <<",\"estimated_acceleration_world\":"<<jsonVector(controller_.state().acceleration_world)
+           <<",\"model_acceleration_world\":"<<jsonVector(tf::quatRotate(q,out.force)/out.dynamics.effective_mass)
+           <<",\"allocated_force_body\":"<<jsonVector(out.allocated_force)
+           <<",\"allocated_torque_body\":"<<jsonVector(out.allocated_torque)
            <<",\"position_xyz\":"<<jsonVector(point(sample.pose.pose))
            <<",\"navigation_velocity_raw\":"<<jsonVector(tf::Vector3(sample.twist.linear.x,sample.twist.linear.y,sample.twist.linear.z))
            <<",\"estimated_velocity_world\":"<<jsonVector(controller_.velocity())
@@ -306,6 +409,11 @@ private:
            <<",\"force_feedforward_world\":"<<jsonVector(out.feedforward)
            <<",\"force_feedback_world\":"<<jsonVector(out.feedback)
            <<",\"force_budget\":"<<out.force_budget<<",\"torque_budget\":"<<out.torque_budget
+           <<",\"braking_required\":"<<out.braking.active<<",\"braking_feasible\":"<<out.braking.feasible
+           <<",\"braking_verified\":"<<out.braking_verified<<",\"braking_required_force\":"<<out.braking.required_force
+           <<",\"braking_reserved_force\":"<<out.braking.reserved_force<<",\"braking_delivered_force\":"<<out.delivered_braking
+           <<",\"braking_safe_speed\":"<<out.braking.safe_speed<<",\"braking_effective_delay\":"<<out.braking.delay
+           <<",\"path_lateral_error\":"<<out.path_lateral_error
            <<",\"linear_braking\":"<<out.linear_braking<<",\"angular_braking\":"<<out.angular_braking
            <<",\"trajectory_remaining\":"<<out.remaining_time<<",\"tracking_error\":"<<out.tracking_error
            <<",\"estimated_mass\":"<<out.dynamics.effective_mass<<",\"safe_braking\":"<<out.dynamics.safe_braking
@@ -322,6 +430,10 @@ private:
            <<",\"boundary_brake\":"<<(boundary_brake?"true":"false");
         if (control_has_target_) {
             const auto angles=scoringAngles(sample.pose.pose,control_target_);
+            const auto report=qualification(sample,control_target_,controller_.state(),ros::Time::now().toSec());
+            log<<",\"qualification_minimum\":"<<report.minimum()<<",\"qualification_margins\":{";
+            for(size_t i=0;i<report.names.size();++i){if(i)log<<",";log<<"\""<<report.names[i]<<"\":"<<report.margins[i];}
+            log<<"}";
             log<<",\"position_error\":"<<positionError(sample.pose.pose,control_target_.pose.pose)
                <<",\"centering_error\":"<<angles.centering<<",\"roll_error\":"<<angles.roll
                <<",\"projected_roll_error\":"<<angles.projected_roll<<",\"roll_conditioning\":"<<angles.conditioning;
@@ -346,10 +458,10 @@ private:
                     if (!wrench_active_) {
                         previous_tick=-1; last_tick_wall=ros::WallTime::now();
                     } else {
-                        if (!running()) beginEmergencyUnlocked();
+                        if (!running() && !(finishing_goal_&&!stopped_&&now<mission_started_.load()+mission_limit_)) beginEmergencyUnlocked();
                         if (emergency_ && (now>=emergency_sim_end_ || ros::WallTime::now().toSec()>=emergency_wall_end_)) {
                             wrench_active_=false; emergency_done_=true; zeroWrench();
-                            ROS_WARN("V9 controlled-stop window ended; physical rest not guaranteed");
+                            ROS_WARN("V14 controlled-stop window ended; physical rest not guaranteed");
                         } else if (previous_tick>=0 && now<previous_tick) {
                             throw std::runtime_error("Simulation clock moved backwards");
                         } else if (previous_tick<0 || now-previous_tick>=0.02) {
@@ -360,10 +472,10 @@ private:
                                 zeroWrench();
                                 if (missing_since<0) {
                                     missing_since=now; missing_wall=ros::WallTime::now();
-                                    ROS_WARN("V9 feedback degraded: zero command while waiting for fresh navigation");
+                                    ROS_WARN("V14 feedback degraded: zero command while waiting for fresh navigation");
                                 }
                                 if (emergency_) { wrench_active_=false; emergency_done_=true; }
-                                else if (now-missing_since>1.0 || (ros::WallTime::now()-missing_wall).toSec()>4.0)
+                                else if (now-missing_since>1.0 || (ros::WallTime::now()-missing_wall).toSec()>navigation_timeout_wall_)
                                     throw std::runtime_error("Sustained navigation loss; no verified blind-stop mechanism");
                             } else {
                                 if (envelope_.enabled && sample.pose.header.frame_id!=boundary_frame_)
@@ -391,7 +503,7 @@ private:
                                     if (recovery_since<0) recovery_since=now;
                                     if (now-recovery_since>=0.40 && controller_.velocity().length()<0.03 && controller_.angularVelocity().length()<0.06) {
                                         recovering=false;
-                                        ROS_INFO("V9 navigation recovered; resuming bounded control");
+                                        ROS_INFO("V14 navigation recovered; resuming bounded control");
                                     }
                                 }
                                 navigation_ready_=!recovering;
@@ -406,35 +518,51 @@ private:
                                     stopped_=true; beginEmergencyUnlocked();
                                     ROS_ERROR_THROTTLE(1.0,"Measured pose outside verified region: braking with fresh feedback");
                                 }
+                                double capture_limit=.015;bool geometry_valid=true;
+                                if(control_has_target_){
+                                    const auto angles=scoringAngles(sample.pose.pose,control_target_);
+                                    const double limit=std::min(control_target_.radius*band_margin_,control_target_.is_goal?goal_position_tolerance_:position_tolerance_);
+                                    capture_limit=std::max(.005,limit-(target_position_-point(control_target_.pose.pose)).length());
+                                    geometry_valid=positionError(sample.pose.pose,control_target_.pose.pose)<=limit&&
+                                        angles.centering<=control_target_.centering_limit*band_margin_&&angles.roll<=control_target_.roll_limit*band_margin_&&
+                                        angleError(sample.pose.pose,control_target_.pose.pose)<=angle_tolerance_;
+                                }
+                                controller_.setGeometryValid(geometry_valid);
                                 const auto out=controller_.command(position,q,target_position_,target_attitude_,control_config_,
                                     now,control_has_target_&&control_target_.is_goal,judgment_hold_,
-                                    recovering || forced_recovery_ || boundary_brake,emergency_,control_has_target_?control_target_.radius:0.05,envelope_);
+                                    recovering || forced_recovery_ || boundary_brake,emergency_,capture_limit,envelope_);
                                 if(recovering||forced_recovery_||boundary_brake||out.replans>0||out.mode==wrench_control::Mode::Recover)leg_degraded_=true;
                                 if(out.generation!=last_generation){
-                                    ROS_INFO("V9_TRAJECTORY generation=%u remaining=%.3f",out.generation,out.remaining_time);
+                                    ROS_INFO("V14_TRAJECTORY generation=%u remaining=%.3f",out.generation,out.remaining_time);
                                     if(out.replans>0)leg_degraded_=true;
                                     last_generation=out.generation;
-                                    if(!first_trajectory_&&control_has_target_){first_trajectory_=true;ROS_INFO("V9_INIT_12 FIRST_TRAJECTORY_STARTED");}
+                                    if(!first_trajectory_&&control_has_target_){first_trajectory_=true;ROS_INFO("V14_INIT_12 FIRST_TRAJECTORY_STARTED");}
                                 }
-                                if(out.mode!=previous_mode){ROS_INFO("V9_STATE from=%s to=%s reason=%s",wrench_control::modeName(previous_mode),wrench_control::modeName(out.mode),out.reason);previous_mode=out.mode;}
+                                if(out.mode!=previous_mode){ROS_INFO("V14_STATE from=%s to=%s reason=%s",wrench_control::modeName(previous_mode),wrench_control::modeName(out.mode),out.reason);previous_mode=out.mode;}
                                 const bool saturated=out.force_budget+out.torque_budget>0.98;
-                                if(saturated!=last_saturation&&now-last_allocation_event>=0.25){last_allocation_event=now;ROS_INFO("V9_ALLOCATOR saturated=%d force_fraction=%.3f torque_fraction=%.3f",saturated,out.force_budget,out.torque_budget);last_saturation=saturated;}
-                                if(now-last_dynamics>=2){ROS_INFO("V9_DYNAMICS mass=%.4f acceleration=%.4f safe_braking=%.4f samples=%u",out.dynamics.effective_mass,out.dynamics.acceleration,out.dynamics.safe_braking,out.dynamics.braking_samples);last_dynamics=now;}
+                                if(saturated!=last_saturation&&now-last_allocation_event>=0.25){last_allocation_event=now;ROS_INFO("V14_ALLOCATOR saturated=%d force_fraction=%.3f torque_fraction=%.3f",saturated,out.force_budget,out.torque_budget);last_saturation=saturated;}
+                                if(now-last_dynamics>=2){ROS_INFO("V14_DYNAMICS mass=%.4f acceleration=%.4f safe_braking=%.4f samples=%u",out.dynamics.effective_mass,out.dynamics.acceleration,out.dynamics.safe_braking,out.dynamics.braking_samples);last_dynamics=now;}
                                 if (!wrench_pub_.getNumSubscribers()) throw std::runtime_error("Wrench subscriber disconnected");
                                 geometry_msgs::WrenchStamped msg;
                                 msg.header.stamp=ros::Time::now(); msg.header.frame_id="body";
                                 tf::vector3TFToMsg(out.force,msg.wrench.force); tf::vector3TFToMsg(out.torque,msg.wrench.torque);
+                                // Audit the exact body-frame values passed to the publisher; no
+                                // command scaling or slew is permitted after this point.
+                                const tf::Vector3 published_force(msg.wrench.force.x,msg.wrench.force.y,msg.wrench.force.z);
+                                const tf::Vector3 published_torque(msg.wrench.torque.x,msg.wrench.torque.y,msg.wrench.torque.z);
+                                if(!wrench_control::brakingSatisfied(published_force,published_torque,out.braking,control_config_))
+                                    throw std::runtime_error("Published wrench violates braking reservation");
                                 wrench_pub_.publish(msg);
-                                if (now-last_log>=0.25) {
+                                if (now-last_log>=telemetry_period_) {
                                     const double age=sample.pose.header.stamp.isZero()?0:(ros::Time::now()-sample.pose.header.stamp).toSec();
                                     logControl(sample,q,out,age,boundary_brake); last_log=now; previous_mode=out.mode;
                                 }
                                 if (emergency_ && controller_.ready() && speed<0.015 && controller_.angularVelocity().length()<0.025) {
                                     emergency_done_=true; wrench_active_=false; zeroWrench();
-                                    ROS_INFO("V9 controlled stop reached measured low velocities");
+                                    ROS_INFO("V14 controlled stop reached measured low velocities");
                                 }
                             }
-                        } else if ((ros::WallTime::now()-last_tick_wall).toSec()>2.0) {
+                        } else if ((ros::WallTime::now()-last_tick_wall).toSec()>clock_stall_timeout_wall_) {
                             throw std::runtime_error("Simulation clock stalled during wrench control");
                         }
                     }
@@ -443,7 +571,7 @@ private:
             }
         } catch (const std::exception& e) {
             stopped_=true; navigation_ready_=false;
-            ROS_ERROR_STREAM("V9 control fault: "<<e.what());
+            ROS_ERROR_STREAM("V14 control fault: "<<e.what());
         }
         disableWrench();
     }
@@ -475,7 +603,7 @@ private:
                 previous = ros::Time::now();
                 last_tick = ros::WallTime::now();
             }
-            if ((ros::WallTime::now() - last_tick).toSec() > 120.0)
+            if ((ros::WallTime::now() - last_tick).toSec() > clock_stall_timeout_wall_)
                 throw std::runtime_error("Simulation clock stalled");
             ros::WallDuration(0.01).sleep();
         }
@@ -518,10 +646,29 @@ private:
             return false;
         }
         service = reply.second;
-        ROS_INFO_STREAM("V9_SERVICE name="<<client.getService()<<" simulation_seconds="<<(ros::Time::now()-service_began).toSec());
+        ROS_INFO_STREAM("V14_SERVICE name="<<client.getService()<<" simulation_seconds="<<(ros::Time::now()-service_began).toSec());
         ROS_INFO_STREAM(client.getService() << ": success=" << service.response.success
                         << " message=" << service.response.message);
         return running() && service.response.success;
+    }
+
+    void notifyMissionEnded() {
+        if(finish_attempted_.exchange(true))return;
+        ROS_WARN("V14_FINALIZE mission_complete=%d; reporting end of attempt",static_cast<int>(mission_complete_.load()));
+        const auto until=ros::WallTime::now()+ros::WallDuration(service_timeout_);
+        while(ros::ok()&&!finish_service_.exists()&&ros::WallTime::now()<until)ros::WallDuration(0.05).sleep();
+        if(!ros::ok()||!finish_service_.exists()){ROS_ERROR("V14_FINISH unavailable; node will shut down");return;}
+        auto client=finish_service_;
+        std::packaged_task<std::pair<bool,krpc_ib2_msgs::MissionFinished>()> task([client]()mutable{
+            krpc_ib2_msgs::MissionFinished service;
+            const bool ok=client.call(service);return std::make_pair(ok,service);
+        });
+        auto result=task.get_future();std::thread(std::move(task)).detach();
+        while(ros::ok()&&ros::WallTime::now()<until&&result.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)
+            ros::WallDuration(0.02).sleep();
+        if(result.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready){ROS_ERROR("V14_FINISH outcome unknown; no duplicate retry");return;}
+        try{const auto reply=result.get();ROS_INFO_STREAM("V14_FINISH transport="<<reply.first<<" accepted="<<reply.second.response.success<<" message="<<reply.second.response.message);}
+        catch(const std::exception& error){ROS_ERROR_STREAM("V14_FINISH exception: "<<error.what());}
     }
 
     static std::vector<double> array(const boost::property_tree::ptree& tree) {
@@ -640,7 +787,7 @@ private:
                 return false;
             }
             if (!client.isServerConnected() || ros::Time::now() >= deadline ||
-                (ros::WallTime::now() - last_tick).toSec() > 120.0) {
+                (ros::WallTime::now() - last_tick).toSec() > clock_stall_timeout_wall_) {
                 ROS_ERROR("%s timed out or disconnected; cancelling and halting mission", name);
                 stopped_ = true;
                 break;
@@ -657,8 +804,9 @@ private:
         {std::lock_guard<std::mutex> lock(control_mutex_);map.clearance+=std::max(0.02,2*controller_.state().position_uncertainty);}
         const auto path=map.path(point(initial),point(command_pose));
         if(path.empty())throw std::runtime_error("No collision-free transition in verified envelope");
-        if(path.size()>1){leg_degraded_=true;ROS_INFO("V9_DETOUR checkpoint=%d segments=%zu",target.checkpoint_id,path.size());}
-        const double until=std::min(leg_deadline_-2.0,ros::Time::now().toSec()+move_timeout_);
+        if(path.size()>1){leg_degraded_=true;ROS_INFO("V14_DETOUR checkpoint=%d segments=%zu",target.checkpoint_id,path.size());}
+        const double until=capture_deadline_;
+        if(until<=ros::Time::now().toSec())return false;
         for(size_t segment=0;segment<path.size();++segment){
             const bool final_segment=segment+1==path.size();auto waypoint=command_pose;
             waypoint.position.x=path[segment].x();waypoint.position.y=path[segment].y();waypoint.position.z=path[segment].z();
@@ -669,14 +817,19 @@ private:
                 if(final_segment&&stableSample(target))return true;
                 ib2_msgs::Navigation sample;unsigned seq;
                 if(navigation_ready_&&navigation(sample,seq)){
+                    if(ros::Time::now().toSec()>=motion_deadline_&&positionError(sample.pose.pose,waypoint)>.12){
+                        ROS_WARN("V14_MOTION_TIMEOUT checkpoint=%d committed motion allowance exhausted",target.checkpoint_id);return false;}
                     if(!final_segment){std::lock_guard<std::mutex> lock(control_mutex_);
                         if(positionError(sample.pose.pose,waypoint)<0.015&&controller_.velocity().length()<0.012&&
                            angleError(sample.pose.pose,waypoint)<0.10&&controller_.angularVelocity().length()<0.03){arrived=true;break;}}
                     if(ros::Time::now().toSec()-last_log>=0.5){
                         last_log=ros::Time::now().toSec();logPose(target,"wrench approach");
                         const double error=positionError(sample.pose.pose,waypoint)+0.15*angleError(sample.pose.pose,waypoint);
-                        if(error<best-0.01){best=error;progress=last_log;}
-                        if(last_log-progress>12.0){ROS_WARN("CP %d no meaningful approach progress for 12s",target.checkpoint_id);break;}
+                        if(error<best-0.002){best=error;progress=last_log;}
+                        const bool in_region=positionError(sample.pose.pose,target.pose.pose)<
+                            std::min(target.radius*band_margin_,target.is_goal?goal_position_tolerance_:position_tolerance_);
+                        if(in_region)progress=last_log;
+                        if(!in_region&&positionError(sample.pose.pose,waypoint)>.12&&last_log-progress>15.0){ROS_WARN("CP %d transit stalled for 15s",target.checkpoint_id);break;}
                     }
                 }
                 if(!pause(0.02))return false;
@@ -684,8 +837,7 @@ private:
             if(!arrived)break;
         }
         leg_degraded_=true;
-        ROS_WARN("CP %d approach budget exhausted: braking before replanning",target.checkpoint_id);
-        if(!brakeAndWait(std::min(3.0,std::max(0.0,leg_deadline_-ros::Time::now().toSec())))){stopped_=true;requestEmergency();}
+        ROS_WARN("CP %d approach budget exhausted; preserving local recovery and judge reserve",target.checkpoint_id);
         return false;
     }
 
@@ -704,6 +856,7 @@ private:
             if (!running()) return false;
             judging_=true; checkpoint_.sendGoal(goal);
         }
+        const double judge_started=ros::Time::now().toSec();
         const bool done=waitAction(checkpoint_,std::min(judge_timeout_,std::max(0.0,leg_deadline_-ros::Time::now().toSec())),"Checkpoint judgement",&target);
         std::lock_guard<std::mutex> lock(action_mutex_);
         judging_=false;
@@ -713,6 +866,9 @@ private:
             ROS_ERROR("Judgment outcome unavailable; refusing an ambiguous retry");
             return false;
         }
+        const double latency=ros::Time::now().toSec()-judge_started;
+        if(latency>0&&latency<judge_timeout_)judge_latency_=.8*judge_latency_+.2*latency;
+        ROS_INFO("V14_JUDGE_TIMING checkpoint=%d latency=%.3f",id,latency);
         ROS_INFO_STREAM("Checkpoint "<<id<<": "<<result->message);
         if (!result->success) return false;
         int band=0;
@@ -724,7 +880,7 @@ private:
             all_level3_=false;
             ROS_WARN("CP %d accepted with band=%d (0=unreported). No rejudge: local API forbids upgrading passed checkpoints",id,band);
         }
-        ROS_INFO("V9_AWARD checkpoint=%d band=%d margin_breached=%d",id,band,judgment_breached_);
+        ROS_INFO("V14_AWARD checkpoint=%d band=%d margin_breached=%d",id,band,judgment_breached_);
         return true;
     }
 
@@ -760,7 +916,7 @@ private:
     bool navigation(ib2_msgs::Navigation& sample, unsigned& sequence) {
         std::lock_guard<std::mutex> lock(navigation_mutex_);
         if (navigation_received_.isZero() ||
-            (ros::WallTime::now()-navigation_received_).toSec() > 2.0 ||
+            (ros::WallTime::now()-navigation_received_).toSec() > navigation_timeout_wall_ ||
             ros::Time::now().toSec()-navigation_sim_received_ > 0.25 ||
             navigation_.status.status == ib2_msgs::NavigationStatus::NAV_OFF) return false;
         if (!navigation_.pose.header.stamp.isZero()) {
@@ -802,7 +958,7 @@ private:
     void calibrateTravel(const geometry_msgs::Pose& from,const geometry_msgs::Pose& to,double elapsed) {
         const bool clean=!leg_degraded_&&!judgment_breached_;
         route_time_.learn(positionError(from,to),angleError(from,to),control_config_,edge_overhead_+stable_duration_+1.0,elapsed,clean);
-        ROS_INFO("V9_CALIBRATION measured=%.3f clean=%d next_expected=%.3f",elapsed,clean,travelEstimate(from,to));
+        ROS_INFO("V14_CALIBRATION measured=%.3f clean=%d next_expected=%.3f",elapsed,clean,travelEstimate(from,to));
     }
 
     judge_geometry::Angles scoringAngles(const geometry_msgs::Pose& pose, const CheckpointTarget& target) {
@@ -833,27 +989,41 @@ private:
         unsigned sequence = 0;
     };
     StabilityWindow stability_;
+    double last_qualification_log_=-1;
 
-    bool poseQualifies(const ib2_msgs::Navigation& sample,const CheckpointTarget& target) {
-        wrench_control::RobotState state;
-        {std::lock_guard<std::mutex> lock(control_mutex_);state=controller_.state();}
-        if(!state.valid||ros::Time::now().toSec()-state.timestamp>0.25||
-           state.velocity_world.length()>linear_tolerance_||state.angular_velocity_body.length()>angular_tolerance_)return false;
+    wrench_control::Qualification qualification(const ib2_msgs::Navigation& sample,const CheckpointTarget& target,
+                                               const wrench_control::RobotState& state,double now) {
+        wrench_control::Qualification report;
+        const auto scoring=scoringAngles(sample.pose.pose,target);
         const double position_limit=std::min(target.radius*band_margin_,target.is_goal?goal_position_tolerance_:position_tolerance_);
-        for(double dt:{0.0,0.5,1.0}){
-            auto pose=sample.pose.pose;
-            const auto p=point(pose)+state.velocity_world*dt;
-            pose.position.x=p.x();pose.position.y=p.y();pose.position.z=p.z();
-            tf::Quaternion q;tf::quaternionMsgToTF(pose.orientation,q);
-            q=q*wrench_control::rotation(state.angular_velocity_body*dt);q.normalize();tf::quaternionTFToMsg(q,pose.orientation);
-            const auto scoring=scoringAngles(pose,target);const double angle=angleError(pose,target.pose.pose);
-            const bool conditioned=scoring.conditioning>=1e-3 ||(angle<=0.025&&scoring.projected_roll<=std::min(2.0,target.roll_limit*band_margin_));
-            const double uncertainty=2*state.position_uncertainty+dt*state.velocity_uncertainty;
-            if(!conditioned||positionError(pose,target.pose.pose)+uncertainty>position_limit||angle>angle_tolerance_||
-               scoring.centering>target.centering_limit*band_margin_||scoring.roll>target.roll_limit*band_margin_)return false;
-        }
-        return true;
+        const double angle=angleError(sample.pose.pose,target.pose.pose);
+        report.set(0,state.valid?std::max(0.0,now-state.timestamp):1.0,.25);
+        report.set(1,positionError(sample.pose.pose,target.pose.pose),position_limit);
+        report.set(2,scoring.centering,target.centering_limit*band_margin_);
+        report.set(3,scoring.roll,target.roll_limit*band_margin_);
+        report.set(4,angle,angle_tolerance_);
+        const bool conditioned=scoring.conditioning>=1e-3 ||
+            (angle<=.025&&scoring.projected_roll<=std::min(2.0,target.roll_limit*band_margin_));
+        report.set(5,conditioned?0:2,1);
+        report.set(6,state.velocity_world.length(),linear_tolerance_);
+        report.set(7,state.angular_velocity_body.length(),angular_tolerance_);
+        const double horizon=.20;
+        auto predicted=sample.pose.pose;
+        const auto forecast=point(predicted)+state.velocity_world*horizon;
+        predicted.position.x=forecast.x();predicted.position.y=forecast.y();predicted.position.z=forecast.z();
+        tf::Quaternion measured;tf::quaternionMsgToTF(sample.pose.pose.orientation,measured);
+        tf::quaternionTFToMsg(measured*wrench_control::rotation(state.angular_velocity_body*horizon),predicted.orientation);
+        const auto predicted_angles=scoringAngles(predicted,target);
+        report.set(8,(forecast-point(target.pose.pose)).length(),position_limit);
+        report.set(9,predicted_angles.centering,target.centering_limit*band_margin_);
+        report.set(10,predicted_angles.roll,target.roll_limit*band_margin_);
+        return report;
     }
+    const char* qualificationReason(const ib2_msgs::Navigation& sample,const CheckpointTarget& target) {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        return qualification(sample,target,controller_.state(),ros::Time::now().toSec()).reason();
+    }
+    bool poseQualifies(const ib2_msgs::Navigation& sample,const CheckpointTarget& target){return std::string(qualificationReason(sample,target))=="ok";}
 
     bool stableSample(const CheckpointTarget& target) {
         const double stable_required = target.is_goal ? goal_stable_duration_ : stable_duration_;
@@ -866,15 +1036,23 @@ private:
             if (stability_.last < 0 || now-stability_.last > 0.25 || now < stability_.last) stability_.since = -1.0;
             stability_.last = now;
             const bool stable=poseQualifies(sample,target);
-            if (!stable) stability_.since = -1.0;
+            if (!stable) {
+                stability_.since=-1.0;
+                if(now-last_qualification_log_>=1.0){
+                    ROS_INFO("V14_QUALIFY checkpoint=%d reject=%s pose_error=%.4f",target.checkpoint_id,
+                        qualificationReason(sample,target),positionError(sample.pose.pose,target.pose.pose));
+                    last_qualification_log_=now;
+                }
+            }
             else if (stability_.since < 0.0) stability_.since = ros::Time::now().toSec();
             else if (now-stability_.since >= stable_required) return true;
         }
         return false;
     }
 
-    bool settle(const CheckpointTarget& target) {
-        const auto deadline = ros::Time(std::min(leg_deadline_,ros::Time::now().toSec()+settle_timeout_));
+    bool settle(const CheckpointTarget& target, double seconds=-1) {
+        if(seconds<0)seconds=settle_timeout_;
+        const auto deadline = ros::Time(std::min(capture_deadline_,ros::Time::now().toSec()+seconds));
         double last_log = -1.0;
         while (running() && ros::Time::now() < deadline) {
             const double now = ros::Time::now().toSec();
@@ -887,24 +1065,64 @@ private:
         return false;
     }
 
+    double redirectTime() {
+        std::lock_guard<std::mutex> lock(control_mutex_);
+        return controller_.velocity().length()/control_config_.braking+
+               controller_.angularVelocity().length()/control_config_.angular_braking;
+    }
+    mission_policy::LegBudget budgetFor(const geometry_msgs::Pose& from,const CheckpointTarget& target,
+                                       const geometry_msgs::Pose& command,double available,double redirect) {
+        const double overhead=edge_overhead_+stable_duration_+1.0;
+        const double predicted=travelEstimate(from,command);
+        if(!std::isfinite(predicted))return {};
+        double motion=std::max(0.0,predicted-overhead);
+        if(positionError(from,command)<.12)motion=std::max(0.0,angleError(from,command)-.10)/.08;
+        const double capture=target.is_goal?10.0:8.0;
+        const double judge=std::max(1.0,std::min(3.0,judge_latency_+.5));
+        return mission_policy::allocate(motion,redirect,capture,judge,2.0,available,move_timeout_);
+    }
+    double goalReserve(const geometry_msgs::Pose& from,const CheckpointTarget& goal) {
+        const auto budget=budgetFor(from,goal,goal.pose.pose,1e6,0);
+        return budget.feasible?budget.required+2.0:std::numeric_limits<double>::infinity();
+    }
     bool completeCheckpoint(const CheckpointTarget& target, const geometry_msgs::Pose& command_pose) {
-        const auto started = ros::Time::now();
+        leg_started_=false;
         const auto initial=actualPose();
-        const double predicted=travelEstimate(initial,command_pose);
-        leg_degraded_=false;
-        double available=mission_deadline_.load()-started.toSec()-pending_reserve_;
-        if(available<predicted+2)available=mission_deadline_.load()-started.toSec()-pending_expected_;
-        const double budget=std::min(available,std::min(move_timeout_+judge_timeout_,std::max(15.0,1.6*predicted+4.0)));
-        if (!std::isfinite(predicted) || budget<predicted+2.0)
-            throw std::runtime_error("Insufficient estimated budget or infeasible transition");
-        leg_deadline_=started.toSec()+budget;
-        ROS_INFO("V9_LEG checkpoint=%d predicted=%.3f budget=%.3f remaining_route_reserve=%.3f",target.checkpoint_id,predicted,budget,pending_reserve_);
+        const auto started = ros::Time::now();
+        const double available=mission_deadline_.load()-started.toSec()-pending_reserve_;
+        const auto budget=budgetFor(initial,target,command_pose,available,redirectTime());
+        if(!budget.feasible){
+            ROS_WARN("V14_INFEASIBLE checkpoint=%d required=%.3f available=%.3f; target unchanged",target.checkpoint_id,budget.required,available);
+            return false;
+        }
+        leg_degraded_=false;leg_started_=true;
+        leg_deadline_=started.toSec()+budget.total;
+        motion_deadline_=started.toSec()+budget.motion;
+        judge_expected_=budget.judge;
+        capture_deadline_=leg_deadline_-judge_expected_-2.0;
+        ROS_INFO("V14_LEG checkpoint=%d required=%.3f total=%.3f motion_window=%.3f capture_expected=%.3f judge_expected=%.3f goal_reserve=%.3f",
+            target.checkpoint_id,budget.required,budget.total,budget.motion,budget.capture,budget.judge,pending_reserve_);
         stability_ = StabilityWindow{};
-        if (!move(target, command_pose)) return false;
+        const bool local=positionError(initial,target.pose.pose)<0.12;
+        if(local){
+            setWrenchTarget(target.pose.pose,&target);
+            {std::lock_guard<std::mutex> lock(control_mutex_);controller_.requestCapture();}
+            ROS_INFO("V14_RECOVER checkpoint=%d active terminal capture; no transit restart",target.checkpoint_id);
+            if(!settle(target,budget.motion+budget.capture))return false;
+        }else if (!move(target, command_pose)) {
+            ib2_msgs::Navigation sample;unsigned seq;
+            if(!navigation_ready_||!navigation(sample,seq))return false;
+            const double error=positionError(sample.pose.pose,target.pose.pose);
+            if(error>0.12)return false;
+            ROS_INFO("V14_RECOVER checkpoint=%d near target; qualifying without transit restart",target.checkpoint_id);
+            {std::lock_guard<std::mutex> lock(control_mutex_);controller_.requestCapture();}
+            stability_=StabilityWindow{};
+            if(!settle(target,std::max(0.0,capture_deadline_-ros::Time::now().toSec())))return false;
+        }
         const auto stable = ros::Time::now();
         bool passed = judge(target);
         if (!passed) {leg_degraded_=true;stability_ = StabilityWindow{};}
-        if (!passed && running() && pause(0.5) && settle(target)) passed = judge(target);
+        if (!passed && running() && settle(target)) passed = judge(target);
         ROS_INFO("CP %d simulation seconds: motion_and_settling=%.3f judgment_and_retry=%.3f",
                  target.checkpoint_id,(stable-started).toSec(),(ros::Time::now()-stable).toSec());
         ROS_INFO("CP %d passed=%d elapsed=%.2f remaining=%.2f", target.checkpoint_id, passed,
@@ -917,35 +1135,35 @@ private:
         const auto clock_until=ros::WallTime::now()+ros::WallDuration(server_timeout_);
         while(ros::ok()&&ros::Time::now().isZero()&&ros::WallTime::now()<clock_until)ros::WallDuration(0.02).sleep();
         if(ros::Time::now().isZero())throw std::runtime_error("Simulation clock unavailable");
-        ROS_INFO("V9_INIT_03 CLOCK_READY");
+        ROS_INFO("V14_INIT_03 CLOCK_READY");
         bool builtin=true;ros::param::get("/platform_launch/ctl_only",builtin);
         if(builtin)throw std::runtime_error("Controller ownership configuration changed");
-        ROS_INFO("V9_INIT_04 OWNERSHIP_VERIFIED ctl_only=false (configuration check)");
+        ROS_INFO("V14_INIT_04 OWNERSHIP_VERIFIED ctl_only=false (configuration check)");
         // Include initialization/service latency in the hard deadline.
         mission_started_ = ros::Time::now().toSec();
         mission_deadline_ = mission_started_.load() + mission_limit_ - finish_margin_;
+        krpc_ib2_msgs::MissionStart start_request;
+        if(!call(start_service_,start_request))throw std::runtime_error("Mission start failed or timed out");
+        ROS_INFO("V14_INIT_09 MISSION_STARTED");
         const auto connection_deadline=ros::WallTime::now()+ros::WallDuration(server_timeout_);
         while (running() && wrench_pub_.getNumSubscribers()==0 && ros::WallTime::now()<connection_deadline)
             ros::WallDuration(0.02).sleep();
         if (!running() || wrench_pub_.getNumSubscribers()==0)
             throw std::runtime_error("Wrench subscriber did not connect");
-        ROS_INFO("V9_INIT_05 WRENCH_CONNECTED");
-        const auto startup_pose=actualPose();ROS_INFO("V9_INIT_06 NAVIGATION_VALID");
+        ROS_INFO("V14_INIT_05 WRENCH_CONNECTED");
+        const auto startup_pose=actualPose();ROS_INFO("V14_INIT_06 NAVIGATION_VALID");
         setWrenchTarget(startup_pose);
-        const auto estimator_until=ros::WallTime::now()+ros::WallDuration(server_timeout_);
+        const auto estimator_until=ros::WallTime::now()+ros::WallDuration(startup_timeout_wall_);
         while(running()&&!navigation_ready_&&ros::WallTime::now()<estimator_until)ros::WallDuration(0.02).sleep();
         if(!navigation_ready_)throw std::runtime_error("State estimator failed to become ready");
-        ROS_INFO("V9_INIT_07 ESTIMATOR_READY");
+        ROS_INFO("V14_INIT_07 ESTIMATOR_READY");
         const auto services_until=ros::WallTime::now()+ros::WallDuration(server_timeout_);
         while(running()&&(!start_service_.exists()||!finish_service_.exists()||!checkpoints_service_.exists())&&ros::WallTime::now()<services_until)ros::WallDuration(0.02).sleep();
         if(!start_service_.exists()||!finish_service_.exists()||!checkpoints_service_.exists()||!waitServer(checkpoint_,"checkpoint"))throw std::runtime_error("Mission services unavailable");
-        ROS_INFO("V9_INIT_08 SERVICES_READY");
-        krpc_ib2_msgs::MissionStart start_request;
-        if (!call(start_service_, start_request)) return;
-        ROS_INFO("V9_INIT_09 MISSION_STARTED");
+        ROS_INFO("V14_INIT_08 SERVICES_READY");
         int goal_id = -1;
         const auto targets = resolve(goal_id);
-        ROS_INFO("V9_INIT_10 CHECKPOINTS_PARSED count=%zu",targets.size());
+        ROS_INFO("V14_INIT_10 CHECKPOINTS_PARSED count=%zu",targets.size());
         if(targets.size()>8)target_time_=hard_target_time_;
         CheckpointTarget goal;
         std::vector<CheckpointTarget> remaining;
@@ -954,15 +1172,22 @@ private:
             else remaining.push_back(target);
         }
         if (targets.empty()||remaining.size()>16) throw std::runtime_error("Unsupported checkpoint count (1 goal plus up to 16 checkpoints)");
-        std::set<int> deferred;
+        mission_policy::RetryLedger retries;
         std::map<int,int> attempts;
         while (running() && !remaining.empty()) {
-            std::vector<CheckpointTarget> candidates=remaining;
-            for (const auto& target:candidates)
-                if (attempts[target.checkpoint_id]>=3)
-                    throw std::runtime_error("Checkpoint retries exhausted; mission incomplete");
             const auto planning_start=ros::WallTime::now();
             const auto current = actualPose();
+            const double available_now=mission_deadline_.load()-ros::Time::now().toSec();
+            const double redirect=redirectTime();
+            std::vector<CheckpointTarget> candidates;
+            for(const auto& cp:remaining){
+                const double distance=positionError(current,cp.pose.pose);
+                if(!retries.eligible(cp.checkpoint_id,awarded_bands_.size(),distance))continue;
+                const auto budget=budgetFor(current,cp,cp.pose.pose,available_now-goalReserve(cp.pose.pose,goal),redirect);
+                if(budget.feasible)candidates.push_back(cp);
+                else ROS_INFO("V14_SKIP checkpoint=%d required=%.2f available_after_goal=%.2f",cp.checkpoint_id,budget.required,available_now-goalReserve(cp.pose.pose,goal));
+            }
+            if(candidates.empty()){ROS_WARN("V14_FALLBACK no feasible new checkpoint leg; preserving goal reserve");break;}
             ROS_INFO("Planning pose xyz=(%.4f,%.4f,%.4f) quaternion=(%.4f,%.4f,%.4f,%.4f)",
                      current.position.x,current.position.y,current.position.z,current.orientation.x,
                      current.orientation.y,current.orientation.z,current.orientation.w);
@@ -1001,13 +1226,12 @@ private:
                 for (size_t j=0; j<poses.size(); ++j) {
                     cost[i][j]=travelEstimate(poses[i],poses[j]);
                     if (j==poses.size()-1) cost[i][j]+=goal_stable_duration_-stable_duration_;
-                    if (i==static_cast<size_t>(start_index) && j<groups.size() && deferred.count(candidates[groups[j]].checkpoint_id))
-                        cost[i][j]+=8.0;
+                    if(i==static_cast<size_t>(start_index)&&j<groups.size())cost[i][j]+=redirect;
                 }
             std::vector<int> order;
             try{order=bestPoseRoute(groups,candidates.size(),cost,0.35);}
             catch(const RouteBudgetExceeded&){
-                ROS_WARN("V9_ROUTE grouped DP budget exceeded; trying nominal-only DP");
+                ROS_WARN("V14_ROUTE grouped DP budget exceeded; trying nominal-only DP");
                 std::vector<int> nominal;std::set<int> seen;
                 for(size_t i=0;i<groups.size();++i)if(seen.insert(groups[i]).second)nominal.push_back(i);
                 nominal.push_back(start_index);nominal.push_back(start_index+1);
@@ -1025,8 +1249,8 @@ private:
                     if(!std::isfinite(cost[from].back()))throw std::runtime_error("Greedy fallback cannot reach goal");
                 }
             }
-            ROS_INFO("V9_ROUTE planning_wall_seconds=%.4f poses=%zu",(ros::WallTime::now()-planning_start).toSec(),groups.size());
-            if(!route_announced_){route_announced_=true;ROS_INFO("V9_INIT_11 ROUTE_READY");}
+            ROS_INFO("V14_ROUTE planning_wall_seconds=%.4f poses=%zu",(ros::WallTime::now()-planning_start).toSec(),groups.size());
+            if(!route_announced_){route_announced_=true;ROS_INFO("V14_INIT_11 ROUTE_READY");}
             std::ostringstream route;
             double estimate=0;
             int previous=start_index;
@@ -1037,54 +1261,64 @@ private:
             }
             estimate+=cost[previous].back();
             ROS_INFO_STREAM("Selected estimated route: " << route.str() << "goal=" << goal_id << " seconds=" << estimate);
-            const auto target=candidates[groups[order.front()]];
-            const auto command_pose=poses[order.front()];
-            pending_expected_=estimate-cost[start_index][order.front()];
-            pending_reserve_=0;int reserve_from=order.front();
-            for(size_t i=1;i<order.size();++i){pending_reserve_+=travelEstimate(poses[reserve_from],poses[order[i]],true);reserve_from=order[i];}
-            pending_reserve_+=travelEstimate(poses[reserve_from],goal.pose.pose,true)+goal_stable_duration_-stable_duration_;
-            const double available = mission_deadline_.load()-ros::Time::now().toSec();
-            const double target_remaining = mission_started_.load() + target_time_ - ros::Time::now().toSec();
-            ROS_INFO("V9 budget target_remaining=%.2f hard_work_remaining=%.2f estimate=%.2f pending=%zu",
-                     target_remaining, available, estimate, remaining.size());
-            if (estimate > target_remaining)
-                ROS_WARN("Performance target at risk: continuing within unchanged control limits and hard deadline");
-            const double goal_reserve = travelEstimate(target.pose.pose, goal.pose.pose) + 2.0;
-            if (attempts[target.checkpoint_id] > 0 &&
-                available < travelEstimate(current,target.pose.pose) + pending_reserve_)
-                throw std::runtime_error("Insufficient estimated time for recovery and goal");
-            ROS_INFO("CP %d attempt %d/3 goal_reserve=%.2f", target.checkpoint_id,
-                     ++attempts[target.checkpoint_id], goal_reserve);
+            const double available=mission_deadline_.load()-ros::Time::now().toSec();
+            int selected=order.front();
+            if(estimate>available||candidates.size()!=remaining.size()){
+                // Full completion is no longer estimated feasible. Prefer an
+                // actually reachable checkpoint while retaining the goal leg.
+                std::vector<mission_policy::LegBudget> feasible_legs;
+                for(size_t i=0;i<groups.size();++i){const auto& cp=candidates[groups[i]];
+                    feasible_legs.push_back(budgetFor(current,cp,poses[i],available-goalReserve(poses[i],goal),redirect));}
+                selected=mission_policy::shortestFeasible(feasible_legs);
+                if(selected<0){ROS_WARN("V14_FALLBACK no feasible partial-route transition; target unchanged");break;}
+                ROS_WARN("V14_PARTIAL_PLAN full_route=%.2f available=%.2f; selecting feasible shortest leg",estimate,available);
+            }
+            const auto target=candidates[groups[selected]];
+            const auto command_pose=poses[selected];
+            pending_reserve_=goalReserve(command_pose,goal);
+            pending_expected_=0;
+            const auto commit=budgetFor(current,target,command_pose,available-pending_reserve_,redirect);
+            if(!commit.feasible){ROS_WARN("V14_FALLBACK selected transition no longer feasible; no target issued");break;}
+            ROS_INFO("CP %d attempt %d goal_reserve=%.2f",target.checkpoint_id,++attempts[target.checkpoint_id],pending_reserve_);
             if (completeCheckpoint(target,command_pose)) {
                 remaining.erase(std::remove_if(remaining.begin(), remaining.end(),
                     [&target](const CheckpointTarget& item) { return item.checkpoint_id==target.checkpoint_id; }), remaining.end());
             } else {
                 if (!running()) return;
-                deferred.insert(target.checkpoint_id);
-                ROS_WARN("CP %d deferred; replanning from measured pose", target.checkpoint_id);
-                if (!pause(1.0)) return;
+                if(!leg_started_)break;
+                retries.failed(target.checkpoint_id,awarded_bands_.size(),positionError(current,target.pose.pose));
+                ROS_WARN("CP %d failed after a committed feasible leg; no automatic retry round",target.checkpoint_id);
+                // Redirect cost is evaluated from the measured velocity before
+                // any subsequent target is accepted.
+                if(!pause(.1))return;
             }
         }
-        if (!running() || !remaining.empty()) return;
-        if(!route_announced_){route_announced_=true;ROS_INFO("V9_INIT_11 ROUTE_READY goal_only=1");}
+        if (!running()) return;
+        if(!route_announced_){route_announced_=true;ROS_INFO("V14_INIT_11 ROUTE_READY goal_only=1");}
         pending_reserve_=0;pending_expected_=0;
-        bool goal_passed = false;
-        for (int attempt=1; running() && attempt<=3 && !goal_passed; ++attempt) {
-            ROS_INFO("Goal %d attempt %d/3", goal_id, attempt);
-            goal_passed = completeCheckpoint(goal,goal.pose.pose);
-            if (!goal_passed && !pause(1.0)) return;
+        bool goal_passed=false;
+        // A goal CP can be scored with missing ordinary CPs, but the judge only
+        // declares full goal success if every checkpoint has passed.
+        for(int attempt=1;running()&&attempt<=2&&!goal_passed;++attempt){
+            const auto from=actualPose();
+            const auto b=budgetFor(from,goal,goal.pose.pose,mission_deadline_.load()-ros::Time::now().toSec(),redirectTime());
+            if(!b.feasible){ROS_WARN("V14_NO_FEASIBLE_GOAL required=%.2f; ending without target churn",b.required);break;}
+            if(attempt>1&&positionError(from,goal.pose.pose)>.12)break;
+            ROS_INFO("Goal %d attempt %d",goal_id,attempt);
+            goal_passed=completeCheckpoint(goal,goal.pose.pose);
         }
-        if (!goal_passed) throw std::runtime_error("Goal checkpoint was not confirmed");
-        ROS_INFO("V9_SCORE_SUMMARY accepted=%zu all_confirmed_level3=%d",awarded_bands_.size(),all_level3_);
-        krpc_ib2_msgs::MissionFinished finish_request;
-        if (running() && !call(finish_service_, finish_request)) ROS_ERROR("Mission finish was not acknowledged");
+        goal_hold_ready_=goal_passed;
+        mission_complete_=goal_passed&&remaining.empty();
+        ROS_INFO("V14_SCORE_SUMMARY accepted=%zu missing=%zu goal_checkpoint=%d full_completion=%d all_confirmed_level3=%d",
+                 awarded_bands_.size(),remaining.size(),goal_passed,static_cast<int>(mission_complete_.load()),all_level3_);
     }
 
     void startCallback(const platform_msgs::UserLogic::ConstPtr&) {
         if (started_.exchange(true) || !running()) return;
+        mission_wall_started_=ros::WallTime::now().toSec();
         try {
             mission();
-            ROS_INFO("V9 mission callback completed: elapsed=%.2f target=%.1f hard_limit=%.1f",
+            ROS_INFO("V14 mission callback completed: elapsed=%.2f target=%.1f hard_limit=%.1f",
                      ros::Time::now().toSec()-mission_started_.load(),target_time_,mission_limit_);
             if (!stopped_ && ros::Time::now().toSec() >= mission_deadline_.load()) {
                 stopped_ = true;
@@ -1101,6 +1335,7 @@ private:
             cancelActions();
             ROS_ERROR("Mission failed with unknown exception");
         }
+        mission_done_=true;
     }
 
     bool stopProcessing(platform_msgs::StopProcessingUserNode::Request&,
@@ -1117,6 +1352,8 @@ private:
 };
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout,nullptr,_IOLBF,0);
+    std::setvbuf(stderr,nullptr,_IONBF,0);
     ros::init(argc, argv, "krpc_user_cpp");
     ros::NodeHandle nh("~");
     try {

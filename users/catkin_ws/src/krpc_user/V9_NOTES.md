@@ -136,3 +136,34 @@ configuration/package structure checks, archive content comparison and V8/API
 preservation checks were performed. Completion time, scoring, stability and
 platform compatibility still require the user's web-simulator run. Sub-150-second
 completion is an experimental target, not a measured or guaranteed result.
+
+## Submission compile repair
+
+Fixed a missing namespace-closing brace in `include/pose_candidates.h`.
+The unclosed namespace enclosed subsequent headers and the mission node,
+causing compilation failure before execution. This was reproduced in a
+C++14 syntax-only compiler check, and the combined headers plus all twenty
+standalone headers pass that check after the fix.
+
+These checks use declaration-only TF/geometry message substitutes, not the
+actual ROS Melodic dependency stack. A full catkin build was unavailable
+because access to the local Docker socket was denied. No simulator run was
+performed. The corrected upload is `kibo_v9_fixed.tar.gz`; the canonical
+`kibo_v9.tar.gz` is updated to the same bytes. Archive structure, source bytes,
+launch configuration references and preserved V8 files were checked again.
+
+## Subsequent failure-handling repair
+
+The latest upload is `kibo_v9_repaired.tar.gz`. Read `V9_FAILURE_ANALYSIS.md`
+for the audit, confirmed defects, suspected remote-failure explanation and
+verification limits. This revision adds bounded finalization on both success
+and abort, a 30-minute configurable wall watchdog, earlier mission-start
+notification, slow-simulator startup tolerances, heartbeat logging, individually
+bounded allocation requests and zero wrench while the estimator is invalid.
+The mission still uses a 300-second simulation deadline and unchanged force,
+torque, speed and angular-rate limits. Startup milestone numbers are identifiers;
+mission-start acknowledgement now precedes estimator initialization.
+
+The main C++ translation unit was additionally syntax-checked with declaration-only
+ROS/TF/message/Boost substitutes. This supersedes the earlier statement that only
+headers were checked, but remains short of a genuine catkin build or simulator run.
