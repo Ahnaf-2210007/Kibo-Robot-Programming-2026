@@ -4,14 +4,11 @@
 #include <stdexcept>
 #include <cmath>
 #include <functional>
-#include <chrono>
-struct RouteBudgetExceeded:std::runtime_error{RouteBudgetExceeded():std::runtime_error("Route compute budget exhausted") {}};
 
 // Each vertex is one allowed pose. Visit one vertex per checkpoint group.
 // The last two matrix vertices are the measured start and fixed goal.
 inline std::vector<int> bestPoseRoute(const std::vector<int>& group, int groups,
-                                     const std::vector<std::vector<double>>& cost, double budget_seconds=0.35) {
-    auto began=std::chrono::steady_clock::now();unsigned work=0;
+                                     const std::vector<std::vector<double>>& cost) {
     const int poses = static_cast<int>(group.size());
     if (groups < 0 || groups > 16 || cost.size() != group.size()+2)
         throw std::invalid_argument("Invalid route dimensions");
@@ -29,7 +26,6 @@ inline std::vector<int> bestPoseRoute(const std::vector<int>& group, int groups,
     std::vector<double> memo(static_cast<size_t>(full+1)*stride,-1);
     std::vector<int> choice(memo.size(),-1);
     std::function<double(int,int)> solve = [&](int visited,int from) -> double {
-        if((++work&1023)==0 && std::chrono::duration<double>(std::chrono::steady_clock::now()-began).count()>budget_seconds)throw RouteBudgetExceeded();
         if (visited==full) return cost[from][poses+1];
         const auto index=static_cast<size_t>(visited)*stride+from;
         if (memo[index]>=0) return memo[index];

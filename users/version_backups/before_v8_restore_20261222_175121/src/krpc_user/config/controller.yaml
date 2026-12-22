@@ -36,3 +36,6 @@ capture_stall_speed: 0.040
 capture_velocity_gain: 1.0
 capture_max_force: 0.065
 capture_stall_force: 0.075
+
+enable_transit_plan: true
+enable_scheduled_references: true

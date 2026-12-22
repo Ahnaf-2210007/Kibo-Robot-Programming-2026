@@ -12,8 +12,18 @@ def rotate(q,v):
 
 def load(path):
     rows={}
+    compact={}
     for text in read_source(path)[0]:
         for line in text.splitlines():
+            if any(prefix in line for prefix in ('V15_CAL_SAMPLE ','V16_CAL_SAMPLE ','V17_CAL_SAMPLE ')):
+                try:
+                    ts,nav,force,velocity,torque,capture,*_ = line.split('_CAL_SAMPLE ',1)[1].split()
+                    t=float(ts)
+                    f,v=json.loads(force),json.loads(velocity)
+                    if len(f)==len(v)==3 and 0<=t-float(nav)<=.2 and all(math.isfinite(x) for x in [t,*f,*v,float(torque)]):
+                        compact[t]=(t,f,v,float(torque),bool(int(capture)))
+                except (ValueError,TypeError):pass
+                continue
             marker='_TELEMETRY '
             if marker not in line:continue
             try:
@@ -21,7 +31,7 @@ def load(path):
                 if r.get('navigation_age',0)>.2 or not all(math.isfinite(x) for x in [t,*v,*f]):continue
                 rows[t]=(t,f,v,r.get('torque_budget',0),r.get('capture_active',False))
             except (ValueError,KeyError,TypeError,ZeroDivisionError):continue
-    return sorted(rows.values())
+    return sorted((compact or rows).values())
 
 def integrate(rows,times,start,end,col):
     i=bisect.bisect_right(times,start)-1
@@ -85,12 +95,31 @@ def report(paths,validation):
     e,lag,b,nt,nv=min(candidates);independent=sum([design(load(p),lag) for p in validation],[])
     result.update(status='diagnostic_fit',force_gain=b[0],effective_mass_kg=1/b[0],damping=b[1],disturbance=b[2:],effective_delay_seconds=lag,held_out_velocity_rmse=e,training_equations=nt,held_out_equations=nv,independent_velocity_rmse=error(independent,b) if independent else None)
     groups={}
+    acceleration_groups={}
     for rows in runs:
-        for a,z in zip(rows,rows[1:]):
-            dt=z[0]-a[0];speed=math.sqrt(sum(x*x for x in a[2]));power=sum(x*y for x,y in zip(a[1],a[2]))
-            if 0<dt<=.6 and speed>.03 and power<-.001 and not a[4]:
-                axis=max(range(3),key=lambda k:abs(a[2][k]));key=str(axis)+('+' if a[2][axis]>0 else '-')+('/high_torque' if a[3]>.3 else '/low_torque')
-                dec=-sum((z[2][k]-a[2][k])*a[2][k] for k in range(3))/(dt*speed);groups.setdefault(key,[]).append(dec)
+        # Count distinct sustained braking episodes after the fitted response lag.
+        times=[r[0] for r in rows]
+        episode=None
+        for a,z in zip(rows,rows[1:]+[rows[-1]] if rows else []):
+            dt=z[0]-a[0];speed=math.sqrt(sum(x*x for x in a[2]))
+            i=bisect.bisect_right(times,a[0]-lag)-1
+            key=None
+            if i>=0 and 0<dt<=.35 and speed>.03 and not a[4] and not rows[i][4]:
+                f=rows[i][1];norm=math.sqrt(sum(x*x for x in f))
+                alignment=sum(x*y for x,y in zip(f,a[2]))/max(1e-9,norm*speed)
+                if norm>.025 and abs(alignment)>.85:
+                    k=max(range(3),key=lambda k:abs(a[2][k]))
+                    key=('accelerate' if alignment>0 else 'brake',str(k)+('+' if a[2][k]>0 else '-')+('/high_torque' if rows[i][3]>.3 else '/low_torque'))
+            if episode and key!=episode[0]:
+                label,start,v0=episode
+                if a[0]-start>=.45:
+                    phase,direction=label
+                    acceleration=(speed-v0)/(a[0]-start)
+                    if phase=='accelerate':acceleration_groups.setdefault(direction,[]).append(acceleration)
+                    else:groups.setdefault(direction,[]).append(-acceleration)
+                episode=None
+            if key and episode is None:episode=(key,a[0],speed)
+    result['acceleration_groups_diagnostic']={k:{'episodes':len(v),'median':statistics.median(v)} for k,v in acceleration_groups.items()}
     result['braking_groups_diagnostic']={k:{'samples':len(v),'lower_decile':sorted(v)[int(.1*(len(v)-1))]} for k,v in groups.items()}
     return result
 if __name__=='__main__':

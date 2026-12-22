@@ -1,220 +1,160 @@
 #pragma once
-#include "state_estimator.h"
-#include "dynamics_estimator.h"
-#include "position_controller.h"
-#include "attitude_controller.h"
-#include "wrench_allocator.h"
-#include "safety_supervisor.h"
-#include "control_state_machine.h"
-#include "terminal_controller.h"
-#include "flight_envelope.h"
-#include "telemetry.h"
-#include "terminal_capture.h"
-#include "predictive_braking.h"
-#include "motion_profiles.h"
-#include "rotation_coordinator.h"
+#include <tf/transform_datatypes.h>
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
 namespace wrench_control {
+enum class Mode { Transit, Brake, Approach, Hold, Recover, Emergency };
+inline const char* modeName(Mode m) {
+    switch(m) {
+        case Mode::Transit: return "TRANSIT";
+        case Mode::Brake: return "BRAKE";
+        case Mode::Approach: return "APPROACH";
+        case Mode::Hold: return "HOLD";
+        case Mode::Recover: return "RECOVER";
+        default: return "EMERGENCY";
+    }
+}
+struct Config {
+    double mass=3.216, force=0.12, torque=0.006, speed=0.18, rate=0.35;
+    double braking=0.015, angular_braking=0.08;
+    double position_gain=0.65, velocity_gain=1.6, attitude_gain=1.2, rate_gain=0.04;
+    double delay=0.30, stop_margin=0.04, approach_speed=0.06, approach_radius=0.30;
+    void validate() const {
+        for (double x : {mass,force,torque,speed,rate,braking,angular_braking,
+                         position_gain,velocity_gain,attitude_gain,rate_gain,
+                         delay,stop_margin,approach_speed,approach_radius})
+            if (!std::isfinite(x) || x<=0) throw std::runtime_error("Invalid wrench parameter");
+        if (mass*braking>force || approach_speed>speed)
+            throw std::runtime_error("Inconsistent wrench limits");
+    }
+};
+inline tf::Vector3 bounded(tf::Vector3 v, double limit) {
+    const double n=v.length();
+    return n>limit && n>0 ? v*(std::max(0.0,limit)/n) : v;
+}
+inline tf::Vector3 rotationVector(tf::Quaternion q) {
+    q.normalize();
+    if (q.w()<0) q=tf::Quaternion(-q.x(),-q.y(),-q.z(),-q.w());
+    tf::Vector3 axis(q.x(),q.y(),q.z());
+    const double n=axis.length();
+    return n<1e-9 ? axis*2 : axis*(2*std::atan2(n,q.w())/n);
+}
+inline double motionTime(double distance, double speed, double acceleration) {
+    return distance<=speed*speed/acceleration ? 2*std::sqrt(distance/acceleration)
+                                             : distance/speed+speed/acceleration;
+}
+inline double stoppingDistance(double speed, const Config& c) {
+    speed=std::max(0.0,speed);
+    return speed*speed/(2*c.braking)+speed*c.delay+c.stop_margin;
+}
 struct Output {
-    tf::Vector3 force{0,0,0},torque{0,0,0},requested_force{0,0,0},requested_torque{0,0,0},reference{0,0,0};
-    tf::Vector3 reference_position{0,0,0},reference_acceleration{0,0,0},reference_angular{0,0,0},feedforward{0,0,0},feedback{0,0,0};
-    tf::Quaternion reference_attitude{0,0,0,1};
-    Mode mode=Mode::Initialize;const char* reason="startup";
-    double distance=0,stopping=0,closing=0,lateral=0,force_scale=1,torque_scale=1,force_budget=0,torque_budget=0;
-    double remaining_time=0,tracking_error=0;bool linear_braking=false,angular_braking=false;
-    bool capturing=false,capture_stalled=false;
-    BrakingRequirement braking;bool braking_verified=true;double delivered_braking=0,path_lateral_error=0;
-    double along_force=0,linear_power=0,signed_error=0,leg_duration=0;
-    tf::Vector3 allocated_force{0,0,0},allocated_torque{0,0,0},capture_integral{0,0,0};
-    const char* profile="conservative";double active_speed=.18,active_acceleration=.025,active_braking=.015,linear_arrival=0,angular_arrival=0;
-    DynamicsModel dynamics;unsigned generation=0,transitions=0,replans=0;
+    tf::Vector3 force{0,0,0}, torque{0,0,0};
+    tf::Vector3 requested_force{0,0,0}, requested_torque{0,0,0}, reference{0,0,0};
+    Mode mode=Mode::Recover;
+    double distance=0, stopping=0, closing=0, lateral=0, force_scale=1, torque_scale=1;
 };
 class Controller {
-    TerminalCapture capture_;bool geometry_valid_=true;
-    double leg_start_=-1;tf::Vector3 leg_axis_{0,0,0};
-    StateEstimator estimator_;DynamicsEstimator dynamics_;SynchronizedTrajectory trajectory_;StateMachine machine_;
-    bool pending_=true,linear_latch_=false,angular_latch_=false,terminal_latch_=false;
-    double blocked_since_=-1,last_attempt_=-1;
-    DynamicsModel current_model_;
-    double last_command_=-1;
-    unsigned replans_=0;
-    tf::Vector3 angular_world_{0,0,0},previous_force_world_{0,0,0},previous_torque_world_{0,0,0};
+    bool observed_=false;
+    int fresh_samples_=0;
+    double previous_stamp_=0;
+    tf::Vector3 previous_position_, velocity_{0,0,0}, angular_world_{0,0,0};
+    tf::Quaternion previous_attitude_;
+    Mode mode_=Mode::Recover;
 public:
-    void setGeometryValid(bool valid){geometry_valid_=valid;}
-    void requestCapture(){capture_.request();}
-    const RobotState& state()const{return estimator_.state();}
-    const tf::Vector3& velocity()const{return state().velocity_world;}
-    const tf::Vector3& angularVelocity()const{return angular_world_;}
-    const DynamicsModel& dynamics()const{return current_model_;}
-    bool ready()const{return state().valid;}
-    void newTarget(){capture_.reset();leg_start_=-1;blocked_since_=last_attempt_=-1;pending_=true;replans_=0;linear_latch_=angular_latch_=terminal_latch_=false;}
-    bool observe(const tf::Vector3& p,const tf::Quaternion& q,double stamp,const Config& c,const tf::Vector3& nav_v,const tf::Vector3& nav_w,bool verified){
-        bool ok=estimator_.update(p,q,stamp,c,nav_v,nav_w,verified);angular_world_=tf::quatRotate(state().attitude,state().angular_velocity_body);
-        if(ok)dynamics_.update(state(),c);else pending_=true;return ok;
+    const tf::Vector3& velocity() const { return velocity_; }
+    const tf::Vector3& angularVelocity() const { return angular_world_; }
+    bool ready() const { return fresh_samples_>=4; }
+    void newTarget() { mode_=Mode::Transit; }
+    // Duplicate timestamps never feed a derivative. A gap reseeds position but
+    // preserves bounded prior velocity for fresh-feedback braking on reacquisition.
+    bool observe(const tf::Vector3& p, const tf::Quaternion& q, double stamp) {
+        if (observed_) {
+            const double dt=stamp-previous_stamp_;
+            if (dt<=0) return false;
+            if (dt>0.30) {
+                fresh_samples_=0;
+            } else {
+                const tf::Vector3 v=(p-previous_position_)/dt;
+                const tf::Vector3 w=rotationVector(q*previous_attitude_.inverse())/dt;
+                if (v.length()>1.0 || w.length()>3.0) {
+                    fresh_samples_=0;
+                    previous_position_=p; previous_attitude_=q; previous_stamp_=stamp;
+                    return false;
+                }
+                const double alpha=dt/(0.10+dt);
+                velocity_=velocity_*(1-alpha)+v*alpha;
+                angular_world_=angular_world_*(1-alpha)+w*alpha;
+                fresh_samples_=std::min(100,fresh_samples_+1);
+            }
+        }
+        previous_position_=p; previous_attitude_=q; previous_stamp_=stamp;
+        observed_=true;
+        return true;
     }
-    Output command(const tf::Vector3&,const tf::Quaternion&,const tf::Vector3& target,const tf::Quaternion& attitude,
-                   const Config& configured,double now,bool goal,bool judge,bool recover,bool emergency,double scoring_radius,const flight_envelope::Envelope& envelope){
-
-        Output out;auto s=state();s.navigation_age=std::max(0.0,now-s.timestamp);
-        Config c=activeProfile(configured,s,(target-s.position).length(),previous_torque_world_.length()/configured.torque);
-        if(envelope.enabled&&!envelope.inside(s.position)){c.speed=std::min(c.speed,.18);}
-        out.profile=profileName(c);out.active_speed=c.speed;out.active_acceleration=c.acceleration;out.active_braking=c.braking;
-        double dt=last_command_<0?0.02:std::max(0.001,std::min(0.10,now-last_command_));last_command_=now;
-        if(!s.valid){
-            capture_.reset();
-            pending_=true;previous_force_world_=previous_torque_world_=tf::Vector3(0,0,0);
-            machine_.update(Mode::Recover,now,c.min_dwell,true,"estimator_warmup");
-            out.mode=machine_.mode();out.reason=machine_.reason();out.transitions=machine_.transitions();
-            return out;
+    Output command(const tf::Vector3& p, const tf::Quaternion& q,
+                   const tf::Vector3& target, const tf::Quaternion& attitude,
+                   const Config& c, bool hold=false, bool recover=false, bool emergency=false) {
+        Output out;
+        const tf::Vector3 error=target-p;
+        out.distance=error.length();
+        const tf::Vector3 direction=out.distance>1e-8 ? error/out.distance : tf::Vector3(0,0,0);
+        out.closing=velocity_.dot(direction);
+        out.lateral=(velocity_-direction*out.closing).length();
+        out.stopping=stoppingDistance(std::max(0.0,out.closing),c);
+        const tf::Vector3 omega=tf::quatRotate(q.inverse(),angular_world_);
+        const tf::Vector3 angle=rotationVector(q.inverse()*attitude);
+        const bool overspeed=velocity_.length()>c.speed*1.02;
+        const bool angular_brake=omega.length()>c.rate ||
+            (omega.length()>0.08 && omega.length()*omega.length()/(2*c.angular_braking)+omega.length()*c.delay>angle.length());
+        const bool critical=(out.closing>0.025 && out.stopping>=out.distance) || overspeed ||
+            (out.distance<0.30 && out.lateral>0.04) ||
+            (out.distance<0.50 && out.closing < -0.025);
+        if (emergency) mode_=Mode::Emergency;
+        else if (recover || !ready()) mode_=Mode::Recover;
+        else if (critical || (mode_==Mode::Brake && velocity_.length()>0.025 && out.stopping>0.65*out.distance)) mode_=Mode::Brake;
+        else if (hold || (out.distance<0.04 && velocity_.length()<0.025 && angle.length()<0.15)) mode_=Mode::Hold;
+        else if (out.distance<c.approach_radius) mode_=Mode::Approach;
+        else mode_=Mode::Transit;
+        out.mode=mode_;
+        const bool braking=mode_==Mode::Brake || mode_==Mode::Recover || mode_==Mode::Emergency;
+        tf::Vector3 world_force;
+        if (braking) {
+            // Oppose all velocity components, including lateral drift.
+            world_force=bounded(-velocity_*(c.force/0.025),c.force);
+        } else {
+            const double allowed=std::sqrt(2*c.braking*out.distance+c.braking*c.braking*c.delay*c.delay)-c.braking*c.delay;
+            const double phase_limit=mode_==Mode::Transit ? c.speed : c.approach_speed;
+            const double gain=mode_==Mode::Hold ? 0.45 : c.position_gain;
+            out.reference=bounded(error*gain,std::min(phase_limit,std::max(0.0,allowed)));
+            const double damping=mode_==Mode::Transit ? c.velocity_gain : c.velocity_gain*1.25;
+            world_force=(out.reference-velocity_)*(c.mass*damping);
         }
-        auto direction=target-s.position;if(direction.length()<1e-8)direction=s.velocity_world;
-        auto model=dynamics_.model(tf::quatRotate(s.attitude.inverse(),direction),c);out.dynamics=model;current_model_=model;
-
-        // Retain the V11.1 feedback reference; the independent predictive guard
-        // below enforces a minimum braking force when the envelope is exceeded.
-        const auto displacement=target-s.position;
-        const double distance=displacement.length();
-        if(leg_start_<0){leg_start_=now;leg_axis_=distance>1e-8?displacement/distance:tf::Vector3(0,0,0);}
-        out.signed_error=displacement.dot(leg_axis_);out.leg_duration=now-leg_start_;
-        out.path_lateral_error=(displacement-leg_axis_*out.signed_error).length();
-        const auto axis=distance>1e-8?displacement/distance:tf::Vector3(0,0,0);
-        const double available=std::max(0.0,distance-c.stop_margin-s.position_uncertainty);
-        const double a=std::max(0.008,model.safe_braking);
-        const auto reference_envelope=brakingRequirement(s,target,previous_force_world_,c,model,true);
-        double safe_speed=c.unified_braking?std::max(0.0,reference_envelope.safe_speed-s.velocity_uncertainty):
-            std::max(0.0,std::sqrt(a*a*c.delay*c.delay+2*a*available)-a*c.delay);
-        if(envelope.enabled&&distance>1e-8){
-            auto inflated=envelope;inflated.clearance+=2*s.position_uncertainty;
-            const double clearance=inflated.freeDistance(s.position,axis,distance);
-            const auto wall=stoppingEnvelope(clearance,s.velocity_world.dot(axis),s.position_uncertainty,
-                s.velocity_uncertainty,reference_envelope.delay,a,c.stop_margin,model.effective_mass,c.force);
-            safe_speed=std::min(safe_speed,wall.reference_speed);
+        out.requested_force=tf::quatRotate(q.inverse(),world_force);
+        const double allowed_rate=std::sqrt(2*c.angular_braking*angle.length()+c.angular_braking*c.angular_braking*c.delay*c.delay)-c.angular_braking*c.delay;
+        tf::Vector3 rate_reference=bounded(angle*c.attitude_gain,std::min(c.rate,std::max(0.0,allowed_rate)));
+        if (angular_brake || braking) rate_reference=tf::Vector3(0,0,0);
+        out.requested_torque=(rate_reference-omega)*c.rate_gain;
+        // Preserve the V7 normalized budget, but reserve braking authority first.
+        // This is a command limiter, not a certified fan allocation model.
+        if (braking) {
+            const double reserve=angular_brake ? 0.20 : 0.05;
+            out.force=bounded(out.requested_force,c.force*(1-reserve));
+            out.torque=bounded(out.requested_torque,c.torque*std::max(0.0,1-out.force.length()/c.force));
+        } else if (angular_brake) {
+            out.torque=bounded(out.requested_torque,c.torque*0.80);
+            out.force=bounded(out.requested_force,c.force*std::max(0.0,1-out.torque.length()/c.torque));
+        } else {
+            const double scale=std::max(1.0,out.requested_force.length()/c.force+out.requested_torque.length()/c.torque);
+            out.force=out.requested_force/scale; out.torque=out.requested_torque/scale;
         }
-        const double desired_speed=std::min(c.speed,safe_speed);
-        const auto desired_velocity=axis*desired_speed;
-        const auto velocity_error=desired_velocity-s.velocity_world;
-        const auto acceleration=bounded(velocity_error/std::max(0.8,2*c.delay),model.acceleration);
-        const auto angular_error=rotationVector(s.attitude.inverse()*attitude);
-        const double angular_distance=angular_error.length();
-        const double angular_cap=std::min(c.rate,std::min(0.65*angular_distance,std::sqrt(2*model.angular_braking*angular_distance)));
-        const auto desired_omega=angular_distance>1e-8?angular_error*(angular_cap/angular_distance):tf::Vector3(0,0,0);
-        LinearReference linear;linear.position=target;linear.velocity=desired_velocity;linear.acceleration=acceleration;
-        AngularReference angular;angular.attitude=attitude;angular.velocity_world=tf::quatRotate(s.attitude,desired_omega);
-        auto safety=assess(s,target,attitude,c,model);
-        out.distance=distance;out.stopping=safety.stopping;out.closing=safety.closing;out.lateral=safety.lateral;
-        // An emergency override is reserved for measured overspeed or a
-        // departure from the verified flight region. The envelope itself
-        // accounts for ordinary approach braking.
-        linear_latch_=s.velocity_world.length()>c.speed+0.025;
-        angular_latch_=s.angular_velocity_body.length()>c.rate+0.04;
-        if(terminal_latch_ && (distance>0.18||s.velocity_world.length()>0.08))terminal_latch_=false;
-        const double approach_speed=s.velocity_world.length()+s.velocity_uncertainty;
-        const double handover=std::max(.07,std::min(.09,.55*scoring_radius+s.position_uncertainty+
-            approach_speed*reference_envelope.delay+approach_speed*approach_speed/(2*a)));
-        if(distance<handover&&s.velocity_world.length()<.04)terminal_latch_=true;
-        const bool terminal=terminal_latch_||judge;
-        const bool angular_terminal=judge||angular_distance<0.25||(!c.rotation_coordination&&terminal);
-        // Preserve the verified low-speed CAPTURE/HOLD/JUDGE law. The transit
-        // guard remains active through approach until terminal capture is latched.
-        out.braking=brakingRequirement(s,target,previous_force_world_,c,model,
-            !terminal&&!recover&&!emergency);
-        if(terminal){
-            const double speed=s.velocity_world.length();
-            out.stopping=speed*speed/(2*a)+speed*c.delay;
-            linear.position=target;linear.velocity=tf::Vector3(0,0,0);linear.acceleration=tf::Vector3(0,0,0);
-        }
-        if(angular_terminal)angular.velocity_world=tf::Vector3(0,0,0);
-
-        CaptureOutput capture_output;
-        if(terminal&&!recover&&!emergency){
-            auto capture_config=c;
-            capture_config.stop_margin=std::max(.001,.40*scoring_radius-s.position_uncertainty);
-            const auto terminal_envelope=brakingRequirement(s,target,previous_force_world_,capture_config,model,!judge);
-            const double terminal_safe=std::max(0.0,terminal_envelope.safe_speed-s.velocity_uncertainty);
-            capture_output=capture_.control(s,target,c,scoring_radius,geometry_valid_,judge,now,dt,terminal_safe);
-            linear.velocity=capture_output.velocity;linear.acceleration=tf::Vector3(0,0,0);
-            out.capturing=capture_output.capturing;out.capture_stalled=capture_output.stalled;
-            if(c.fast_capture&&out.capturing&&!judge)out.braking=terminal_envelope;
-
-        }
-        if(judge){linear.velocity=tf::Vector3(0,0,0);linear.acceleration=tf::Vector3(0,0,0);angular.velocity_world=tf::Vector3(0,0,0);}
-        Mode desired=Mode::Cruise;const char* reason="trajectory_cruise";
-        if(emergency){desired=Mode::Emergency;reason="emergency";}
-        else if(recover||!s.valid){desired=Mode::Recover;reason="feedback_recovery";}
-        else if(judge){desired=Mode::Judge;reason="judgment_active";}
-        else if(out.braking.active){desired=Mode::Brake;reason="mandatory_predictive_braking";}
-        else if(linear_latch_||angular_latch_){desired=Mode::Brake;reason="stopping_envelope";}
-        else if(out.capturing){desired=Mode::Capture;reason=out.capture_stalled?"position_stall_correction":"active_terminal_capture";}
-        else if(out.distance<(goal?0.025:0.035)&&s.velocity_world.length()<0.018&&s.angular_velocity_body.length()<0.025&&rotationVector(s.attitude.inverse()*attitude).length()<0.10){desired=Mode::Hold;reason="terminal_state";}
-        else if(terminal){desired=Mode::Approach;reason="dynamic_terminal_region";}
-        else if(desired_speed<c.speed-0.001){desired=Mode::Brake;reason="velocity_envelope";}
-        else if(acceleration.length()>1e-5||angular_cap>0.02){desired=Mode::Accelerate;reason="scheduled_acceleration";}
-        if(machine_.mode()==Mode::Hold&&!out.capturing&&!judge&&!emergency&&!recover&&!linear_latch_&&!angular_latch_&&out.distance<0.065&&s.velocity_world.length()<0.035&&rotationVector(s.attitude.inverse()*attitude).length()<0.18){desired=Mode::Hold;reason="hold_hysteresis";}
-        machine_.update(desired,now,c.min_dwell,emergency||recover||linear_latch_||angular_latch_||out.braking.active,reason);
-        ForceRequest force;
-        if(terminal){
-            force.feedback=capture_output.force;
-            force.world=force.feedback;
-        }else{
-            // One velocity loop: do not add a second copy as acceleration feedforward.
-            force.feedback=acceleration*model.effective_mass;force.world=force.feedback;
-        }
-        auto torque=angular_terminal?
-            (bounded(angular_error*c.hold_attitude_gain,0.10)-s.angular_velocity_body)*c.hold_rate_gain:
-            (desired_omega-s.angular_velocity_body)*c.hold_rate_gain;
-        if(linear_latch_&&!recover&&!emergency){
-            tf::Vector3 axis=out.distance>1e-9?(target-s.position)/out.distance:tf::Vector3(0,0,0);
-            auto lateral=s.velocity_world-axis*safety.closing;
-            double needed=std::max(model.safe_braking,std::max(0.0,safety.closing)*std::max(0.0,safety.closing)/(2*std::max(0.02,out.distance-c.stop_margin)));
-            force.world=safety.closing>0?-axis*(c.mass*needed)-lateral*(c.mass*c.velocity_gain):-s.velocity_world*(c.mass*c.velocity_gain);
-        }
-        // Linear braking never unconditionally clears the angular reference.
-        if(angular_latch_)torque=-s.angular_velocity_body*c.hold_rate_gain;
-        if(recover||emergency||!s.valid){force.world=bounded(-s.velocity_world*(c.force/0.025),c.force);torque=-s.angular_velocity_body*c.hold_rate_gain;}
-        out.requested_force=tf::quatRotate(s.attitude.inverse(),force.world);out.requested_torque=torque;
-        double position_lag=distance,angle_lag=angular_distance;
-        double wf=1+std::min(4.0,position_lag/0.04),wt=1+std::min(4.0,angle_lag/0.10);
-        const auto times=arrival(distance,s.velocity_world.dot(axis),angular_distance,angular_distance>1e-8?s.angular_velocity_body.dot(angular_error/angular_distance):0,c);
-        out.linear_arrival=times.linear;out.angular_arrival=times.angular;
-        if(c.rotation_coordination&&!terminal&&!judge){wf=times.force_weight;wt=times.torque_weight;}
-        if(terminal){wt+=6;wf=1+std::min(2.0,distance/0.04);}
-        if(linear_latch_||recover||emergency)wf+=12;if(angular_latch_||recover||emergency)wt+=12;
-        auto allocated=allocate(out.requested_force,out.requested_torque,wf,wt,c);
-        const auto velocity_body=tf::quatRotate(s.attitude.inverse(),s.velocity_world);
-        reserveBraking(allocated.force,allocated.torque,out.braking,velocity_body,c);
-        out.allocated_force=allocated.force;out.allocated_torque=allocated.torque;
-        out.force=allocated.force;out.torque=allocated.torque;
-        if(!terminal&&!angular_terminal&&!linear_latch_&&!angular_latch_&&!recover&&!emergency){
-            auto old_f=tf::quatRotate(s.attitude.inverse(),previous_force_world_),old_t=tf::quatRotate(s.attitude.inverse(),previous_torque_world_);
-            out.force=old_f+bounded(out.force-old_f,0.30*dt);out.torque=old_t+bounded(out.torque-old_t,0.015*dt);
-        }
-        double scale=std::max(1.0,out.force.length()/c.force+out.torque.length()/c.torque);out.force/=scale;out.torque/=scale;
-        // Last operation after slew and shared-budget scaling: restore the braking
-        // reservation if either changed it. Mandatory stops may bypass software slew.
-        reserveBraking(out.force,out.torque,out.braking,velocity_body,c);
-        out.braking_verified=brakingSatisfied(out.force,out.torque,out.braking,c);
-        out.delivered_braking=-out.force.dot(out.braking.axis_body);
-        if(!out.braking_verified)throw std::runtime_error("Final braking reservation violated");
-        previous_force_world_=tf::quatRotate(s.attitude,out.force);previous_torque_world_=tf::quatRotate(s.attitude,out.torque);
-        if(terminal&&!recover&&!emergency)capture_.antiWindup(force.world,previous_force_world_,displacement);
-        out.capture_integral=capture_.integral();out.along_force=previous_force_world_.dot(axis);out.linear_power=previous_force_world_.dot(s.velocity_world);
-        out.force_budget=out.force.length()/c.force;out.torque_budget=out.torque.length()/c.torque;
-        out.force_scale=out.requested_force.length()>1e-12?out.force.length()/out.requested_force.length():1;
-        out.torque_scale=torque.length()>1e-12?out.torque.length()/torque.length():1;
-        dynamics_.record(now,previous_force_world_,out.torque,s.valid&&!recover&&!emergency&&!judge);
-        out.mode=machine_.mode();out.reason=machine_.reason();out.transitions=machine_.transitions();out.generation=trajectory_.generation;
-        out.linear_braking=out.braking.active||desired_speed<c.speed-0.001||linear_latch_;out.angular_braking=angular_cap<c.rate-0.001||angular_latch_;
-        out.reference=linear.velocity;out.reference_position=linear.position;out.reference_acceleration=linear.acceleration;
-        out.reference_attitude=angular.attitude;out.reference_angular=tf::quatRotate(s.attitude.inverse(),angular.velocity_world);
-        out.feedforward=force.feedforward;out.feedback=force.world-force.feedforward;out.remaining_time=distance/std::max(0.02,desired_speed);out.tracking_error=position_lag;
-        if(pending_&&!recover&&!emergency){pending_=false;++trajectory_.generation;out.generation=trajectory_.generation;}
-        if(recover||emergency){
-            out.reference=out.reference_acceleration=out.reference_angular=out.feedforward=tf::Vector3(0,0,0);
-            out.feedback=force.world;out.remaining_time=0;
-        }
-        out.replans=replans_;
-        for(int i=0;i<3;++i)if(!std::isfinite(out.force[i])||!std::isfinite(out.torque[i]))throw std::runtime_error("Non-finite wrench output");
+        out.force_scale=out.requested_force.length()>1e-12 ? out.force.length()/out.requested_force.length() : 1;
+        out.torque_scale=out.requested_torque.length()>1e-12 ? out.torque.length()/out.requested_torque.length() : 1;
+        for (int i=0;i<3;++i)
+            if (!std::isfinite(out.force[i]) || !std::isfinite(out.torque[i]))
+                throw std::runtime_error("Non-finite wrench output");
         return out;
     }
 };
-inline double stoppingDistance(double speed,const Config& c){return speed*speed/(2*c.braking)+speed*c.delay+c.stop_margin;}
 }

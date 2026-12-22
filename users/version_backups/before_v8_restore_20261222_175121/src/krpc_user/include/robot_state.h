@@ -20,14 +20,16 @@ struct Config {
     double min_dwell=0.45,estimator_window=0.12,estimator_filter=0.08;
     double capture_gain=.70,capture_stall_gain=1.0,capture_speed=.030,capture_stall_speed=.040;
     double capture_velocity_gain=1.0,capture_force=.065,capture_stall_force=.075;
+    bool transit_plan=true,schedule_motion=true;
     bool fast_capture=true,unified_braking=true,rotation_coordination=true;
+    bool simulator_fast=false;
     bool profile_verified=false,boundary_verified=false;
     bool navigation_verified=false,inertia_verified=false,adaptive_braking=false;
     tf::Vector3 inertia{0,0,0};
     void validate()const {
         for(double x:{mass,force,torque,speed,rate,acceleration,braking,angular_acceleration,angular_braking,position_gain,velocity_gain,attitude_gain,rate_gain,hold_position_gain,hold_velocity_gain,hold_attitude_gain,hold_rate_gain,delay,stop_margin,approach_speed,approach_radius,min_dwell,estimator_window,estimator_filter,capture_gain,capture_stall_gain,capture_speed,capture_stall_speed,capture_velocity_gain,capture_force,capture_stall_force})
             if(!std::isfinite(x)||x<=0)throw std::runtime_error("Invalid controller parameter");
-        if(force>0.12||torque>0.006||speed>(profile_verified&&boundary_verified?.22:.18)||rate>0.35||mass*acceleration>force||mass*braking>force||estimator_window>0.30)
+        if(force>0.12||torque>0.006||speed>((simulator_fast||(profile_verified&&boundary_verified))?.22:.18)||rate>0.35||mass*acceleration>force||mass*braking>force||estimator_window>0.30)
             throw std::runtime_error("Configuration exceeds baseline caps or model consistency");
         if(capture_force>force||capture_stall_force>force||capture_speed>.04||capture_stall_speed>.05)throw std::runtime_error("Invalid capture cap");
         if(inertia_verified)for(int i=0;i<3;++i)if(!std::isfinite(inertia[i])||inertia[i]<=0)throw std::runtime_error("Invalid verified inertia");

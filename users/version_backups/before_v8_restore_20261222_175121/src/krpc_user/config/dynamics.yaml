@@ -16,9 +16,9 @@ navigation_angular_frame: ""
 inertia_verified: false
 inertia_diagonal: [0.0, 0.0, 0.0]
 
-# Requested profile remains gated by numeric calibration and verified map.
+# Experimental fast profile is selected only with a ROS simulation clock.
 enable_calibration_stream: true
-maximum_requested_profile: balanced
+maximum_requested_profile: simulator_fast
 calibration:
   schema_version: 1
   verified: false

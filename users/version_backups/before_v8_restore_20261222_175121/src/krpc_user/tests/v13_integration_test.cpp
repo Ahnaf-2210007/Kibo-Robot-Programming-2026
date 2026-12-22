@@ -22,5 +22,7 @@ int main(){
     Controller ctl;tf::Quaternion q(0,0,0,1);tf::Vector3 z(0,0,0);flight_envelope::Envelope env;
     for(int i=0;i<30;++i)ctl.observe(z,q,i*.02,c,z,z,false);
     auto out=ctl.command(z,q,tf::Vector3(2,0,0),q,c,.60,false,false,false,false,.04,env);
+    assert(std::abs(out.reference_acceleration.length()-.028)<1e-6);
+    assert(std::abs(out.force.length()-c.mass*.028)<1e-6);
     assert(out.active_speed==.20);assert(out.force_budget+out.torque_budget<=1+1e-9);
 }

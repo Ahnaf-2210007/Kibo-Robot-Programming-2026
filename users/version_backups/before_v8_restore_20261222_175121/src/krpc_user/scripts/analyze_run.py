@@ -21,7 +21,7 @@ def analyze(texts, authoritative=None):
     awards = {}
     for text in texts:
         for line in text.splitlines():
-            match = re.search(r'(?:V(?:10|11(?:_[12])?)|V1[234])_TELEMETRY\s+(\{.*\})', line)
+            match = re.search(r'(?:V(?:10|11(?:_[12])?)|V1[234567])_TELEMETRY\s+(\{.*\})', line)
             if match:
                 try:
                     row = json.loads(match.group(1))
@@ -29,19 +29,19 @@ def analyze(texts, authoritative=None):
                         telemetry.append(row)
                 except (ValueError, TypeError):
                     pass
-            match = re.search(r'(?:V11(?:_[12])?|V1[234])_CALIBRATION\s+(\{.*\})', line)
+            match = re.search(r'(?:V11(?:_[12])?|V1[234567])_CALIBRATION\s+(\{.*\})', line)
             if match:
                 try:
                     audits.append(json.loads(match.group(1)))
                 except ValueError:
                     pass
-            match = re.search(r'(?:V11(?:_[12])?|V1[234])_JUDGE_TIMING checkpoint=(\d+) latency=([0-9.]+)', line)
+            match = re.search(r'(?:V11(?:_[12])?|V1[234567])_JUDGE_TIMING checkpoint=(\d+) latency=([0-9.]+)', line)
             if match:
                 latencies.append(float(match.group(2)))
             match = re.search(r'(?:CP|Goal) (\d+) attempt (\d+)', line)
             if match:
                 attempts[match.group(1)] = max(attempts[match.group(1)], int(match.group(2)))
-            match = re.search(r'(?:V(?:10|11(?:_[12])?)|V1[234])_AWARD checkpoint=(\d+) band=(\d+) margin_breached=(\d+)', line)
+            match = re.search(r'(?:V(?:10|11(?:_[12])?)|V1[234567])_AWARD checkpoint=(\d+) band=(\d+) margin_breached=(\d+)', line)
             if match:
                 awards[match.group(1)] = {'band': int(match.group(2)), 'margin_breached': bool(int(match.group(3)))}
     # Deduplicate mirrored ROS logs by time and checkpoint.
@@ -60,6 +60,7 @@ def analyze(texts, authoritative=None):
                 activities[key]+=dt
                 cp=str(a.get('checkpoint_id', -1))
                 per_checkpoint.setdefault(cp,Counter())[key]+=dt
+        if a.get('transit_phase')=='planned_brake':activities['planned_braking']+=dt
         if a.get('linear_power',0)<0:activities['commanded_energy_removal']+=dt
         if a.get('force_budget', 0) + a.get('torque_budget', 0) >= .98:
             saturation += dt
@@ -74,8 +75,15 @@ def analyze(texts, authoritative=None):
     shortfalls = [max(0.0, r['braking_reserved_force'] - r['braking_delivered_force']) for r in braking_rows
                   if finite(r.get('braking_reserved_force')) and finite(r.get('braking_delivered_force'))]
     margin_breaches = sum(a['margin_breached'] for a in awards.values())
+    accelerating=[r for r in rows if r.get('transit_phase')=='accelerate' and not r.get('braking_required')]
+    accel_forces=[math.sqrt(sum(x*x for x in r['commanded_force_body'])) for r in accelerating if 'commanded_force_body' in r]
+    accel_refs=[math.sqrt(sum(x*x for x in r['reference_acceleration'])) for r in accelerating if 'reference_acceleration' in r]
     return {
         'telemetry_samples': len(rows),
+        'transit_phase_samples': dict(Counter(r.get('transit_phase','unknown') for r in rows)),
+        'peak_published_force_N': max((math.sqrt(sum(x*x for x in r['commanded_force_body'])) for r in rows if 'commanded_force_body' in r),default=None),
+        'median_accelerating_force_N': statistics.median(accel_forces) if accel_forces else None,
+        'median_accelerating_reference_mps2': statistics.median(accel_refs) if accel_refs else None,
         'observed_telemetry_span_seconds': rows[-1]['simulation_time'] - rows[0]['simulation_time'] if rows else None,
         'phase_seconds_sampled': dict(phases),
         'overlapping_activity_seconds_sampled': dict(activities),

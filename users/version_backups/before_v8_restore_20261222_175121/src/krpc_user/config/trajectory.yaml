@@ -14,3 +14,5 @@ startup_timeout_wall: 120.0
 mission_timeout_wall: 1800.0
 clock_stall_timeout_wall: 30.0
 navigation_timeout_wall: 10.0
+
+route_expected_capture_seconds: 3.17

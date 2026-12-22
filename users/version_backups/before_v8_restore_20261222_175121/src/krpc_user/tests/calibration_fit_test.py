@@ -17,3 +17,9 @@ e,lag,b=min(fits)
 assert abs(lag-.2)<=.051 and abs(b[0]-.28)<.02 and abs(b[1]-.035)<.015,(lag,b)
 assert e<.001
 print('Delayed integrated dynamics synthetic recovery: PASS')
+
+import tempfile
+with tempfile.TemporaryDirectory() as directory:
+    log=Path(directory)/'calibration.log'
+    log.write_text('V15_CAL_SAMPLE 1.0 0.99 [0.1,0,0] [0.05,0,0] 0.2 0 [0,0,0] [0,0,0,1]\n')
+    assert m.load(log)==[(1.,[.1,0,0],[.05,0,0],.2,False)]

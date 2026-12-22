@@ -212,10 +212,3 @@ launch XML are validated. Full ROS build and runtime checks remain pending.
 V4 implements the five priority improvements from the supplied analysis. Obstacle
 planning, learned movement-time models, a separate FSM architecture and multi-run
 benchmarking remain future work. No collision-free trajectory guarantee is made.
-
-## Replacement V9
-
-The active `src/user_template_node.cpp` and modular headers implement the replacement
-V9 described in `../V9_NOTES.md`. The superseded V9 source and upload archive were
-removed before restoring the preserved V8 baseline. V8 remains available in
-`users/version_backups/v8` and `users/kibo_v8.tar.gz` at repository level.

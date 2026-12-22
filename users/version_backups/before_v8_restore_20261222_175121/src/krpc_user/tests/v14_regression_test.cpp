@@ -6,6 +6,12 @@
 #include <cmath>
 using namespace wrench_control;
 int main(){
+    const auto start=transitStep(0,.18,.18,.025,.015,.3,3);
+    assert(std::abs(start.acceleration-.025)<1e-9 && start.velocity>0);
+    const auto cruise=transitStep(.18,.18,.18,.025,.015,.3,3);
+    assert(std::abs(cruise.acceleration)<1e-9);
+    const auto brake=transitStep(.12,.11,.18,.025,.015,.3,.48);
+    assert(std::abs(brake.acceleration+.015)<1e-9 && brake.velocity<.12);
     double rest=arrivalTime(3,0,.18,.025,.015);
     assert(std::abs(rest-(3/.18+.18/(2*.025)+.18/(2*.015)))<1e-9);
     assert(arrivalTime(3,.12,.18,.025,.015)<rest);

@@ -19,14 +19,9 @@ struct Arrival {double linear=0,angular=0,force_weight=1,torque_weight=1;};
 inline Arrival arrival(double distance,double closing,double angle,double angular_closing,const Config& c){
     Arrival r;r.linear=arrivalTime(distance,closing,c.speed,c.acceleration,c.braking)+c.delay;
     r.angular=arrivalTime(angle,angular_closing,c.rate,c.angular_acceleration,c.angular_braking);
-    // Compare three allocations under the conservative shared wrench budget.
-    double best=1e30,share=.5;
-    for(double fraction:{.3,.5,.7}){
-        double linear=arrivalTime(distance,closing,c.speed,c.acceleration*fraction,c.braking)+c.delay;
-        double angular=arrivalTime(angle,angular_closing,c.rate,c.angular_acceleration*(1-fraction),c.angular_braking);
-        double cost=std::max(linear,angular);
-        if(cost<best){best=cost;share=fraction;}
-    }
-    r.force_weight=1+6*share;r.torque_weight=1+6*(1-share);return r;
+    // Arrival weights resolve contention only when both requests exceed the budget.
+    const double share=r.linear/std::max(.001,r.linear+r.angular);
+    r.force_weight=1+6*share;r.torque_weight=1+6*(1-share);
+    return r;
 }
 }

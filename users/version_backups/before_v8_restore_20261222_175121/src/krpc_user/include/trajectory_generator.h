@@ -2,6 +2,37 @@
 #include "robot_state.h"
 namespace wrench_control {
 struct LinearReference {tf::Vector3 position{0,0,0},velocity{0,0,0},acceleration{0,0,0};double remaining_time=0;bool braking=false,terminal=false;};
+struct TransitStep {
+    double velocity, acceleration;
+    const char* phase;
+};
+
+// Sample the next command from measured closing speed. The stopping envelope
+// already accounts for delay, uncertainty and clearance. Look ahead one control
+// interval to begin the braking ramp before the mandatory guard intervenes.
+inline TransitStep transitStep(double closing, double safeSpeed, double cruise,
+                               double acceleration, double braking, double horizon, double distance) {
+    // Nonzero initial-speed triangular profile, clipped to cruise speed.
+    // Sample across switches when the peak or braking point falls inside the horizon.
+    const double peak = std::min(cruise,std::sqrt((2*acceleration*braking*distance+
+                                    braking*closing*closing)/(acceleration+braking)));
+    const double rampTime = std::max(0.0,(peak-closing)/acceleration);
+    const double rampDistance = (peak+closing)*rampTime/2;
+    const double cruiseTime = std::max(0.0,distance-rampDistance-peak*peak/(2*braking))/
+                              std::max(1e-8,peak);
+    double sampled = closing+acceleration*std::min(horizon,rampTime);
+    if(closing>peak || (closing>0 && closing*closing>=2*braking*distance))
+        sampled=std::max(0.0,closing-braking*horizon);
+    else if(horizon>rampTime+cruiseTime)
+        sampled=std::max(0.0,peak-braking*(horizon-rampTime-cruiseTime));
+    const double target = std::min(sampled, safeSpeed);
+    const double next = closing + std::max(-braking*horizon,
+                            std::min(acceleration*horizon, target-closing));
+    const double feedforward = (next-closing)/horizon;
+    return {next,feedforward,feedforward < -1e-6 ? "planned_brake" :
+                             feedforward > 1e-6 ? "accelerate" : "cruise"};
+}
+
 class ScalarProfile {
     double distance_=0,ta_=0,tb_=0,tc_=0,peak_=0,af_=0,ab_=0;
 public:

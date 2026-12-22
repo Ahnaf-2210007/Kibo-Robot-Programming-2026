@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "verified": false,
+  "source_runs": [
+    "/Users/mahi/Ahnaf/KIBO-2027/library-read-d5yp6_98/kibo_v15.tar.gz_1_20261222063734__results.zip",
+    "/Users/mahi/Ahnaf/KIBO-2027/library-read-3zzkbnj6/kibo_v14.tar.gz_1_20261221210215__results.zip"
+  ],
+  "validation_runs": [
+    "/Users/mahi/Ahnaf/KIBO-2027/library-read-h6c9x9t2/kibo_v13.tar.gz_1_20261221203435__results.zip"
+  ],
+  "profile_supported": false,
+  "limitations": [
+    "Effective delay includes estimator lag.",
+    "A fit does not establish official speed limits or physical boundaries.",
+    "Directional braking coverage and independent run validation require review."
+  ],
+  "status": "diagnostic_fit",
+  "force_gain": 0.28208966782825134,
+  "effective_mass_kg": 3.544972092380371,
+  "damping": 0.009999621409733083,
+  "disturbance": [
+    -0.0017710423390506788,
+    -0.0017683443497722598,
+    -0.0021416386228431633
+  ],
+  "effective_delay_seconds": 0.35000000000000003,
+  "held_out_velocity_rmse": 0.00451719055983752,
+  "training_equations": 1500,
+  "held_out_equations": 804,
+  "independent_velocity_rmse": 0.0025653530991569377,
+  "acceleration_groups_diagnostic": {
+    "0+/low_torque": {
+      "episodes": 13,
+      "median": 0.017751662040735323
+    },
+    "0-/low_torque": {
+      "episodes": 8,
+      "median": 0.023985666525069796
+    },
+    "0+/high_torque": {
+      "episodes": 3,
+      "median": 0.017683521982062578
+    },
+    "2-/low_torque": {
+      "episodes": 1,
+      "median": 0.023719719778417685
+    },
+    "0-/high_torque": {
+      "episodes": 2,
+      "median": 0.023970722293741323
+    }
+  },
+  "braking_groups_diagnostic": {
+    "0+/low_torque": {
+      "samples": 29,
+      "lower_decile": 0.006884344432765339
+    },
+    "0-/low_torque": {
+      "samples": 19,
+      "lower_decile": 0.012049498337317593
+    },
+    "0-/high_torque": {
+      "samples": 2,
+      "lower_decile": 0.003284741389419163
+    },
+    "2-/low_torque": {
+      "samples": 2,
+      "lower_decile": 0.011880719234175083
+    },
+    "2-/high_torque": {
+      "samples": 1,
+      "lower_decile": 0.008171645851558693
+    },
+    "2+/low_torque": {
+      "samples": 2,
+      "lower_decile": 0.014278119941976348
+    },
+    "2+/high_torque": {
+      "samples": 1,
+      "lower_decile": 0.012615223838053526
+    }
+  }
+}
