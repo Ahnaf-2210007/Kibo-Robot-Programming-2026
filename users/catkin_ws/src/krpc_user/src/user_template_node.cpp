@@ -1,3 +1,4 @@
+// ROS and mission interfaces used by the user node.
 #include <ros/ros.h>
 #include <actionlib/client/simple_action_client.h>
 #include <platform_msgs/UserLogic.h>
@@ -31,6 +32,7 @@
 #include <stdexcept>
 #include <vector>
 
+// Information for one checkpoint, including its position and scoring limits.
 struct CheckpointTarget {
     int checkpoint_id;
     geometry_msgs::PoseStamped pose;
@@ -41,6 +43,7 @@ struct CheckpointTarget {
 
 class UserTemplate {
 public:
+    // Set up ROS services, subscriptions, parameters, and the wrench controller.
     explicit UserTemplate(ros::NodeHandle& nh) : nh_(nh),
         checkpoint_("/event/checkpoint_passed", true) {
         start_service_ = nh_.serviceClient<krpc_ib2_msgs::MissionStart>("/event/mission_start");
@@ -86,6 +89,7 @@ public:
     }
 
     void run() {
+        // Run ROS callbacks and wrench control in separate threads.
         ros::AsyncSpinner spinner(3);
         spinner.start();
         control_thread_ = std::thread(&UserTemplate::controlLoop, this);
@@ -98,6 +102,7 @@ public:
     }
 
 private:
+    // ROS communication clients and the shared mission state.
     ros::NodeHandle nh_;
     ros::Subscriber start_sub_;
     ros::ServiceServer stop_service_;
@@ -141,6 +146,7 @@ private:
     }
 
     void configureWrench() {
+        // Load controller and safety settings, then reject unsafe configurations.
         bool builtin=true;
         ros::param::get("/platform_launch/ctl_only",builtin);
         if (builtin) throw std::runtime_error("V8 requires platform_launch/ctl_only=false");
@@ -197,16 +203,19 @@ private:
     }
 
     void zeroWrench() {
+        // Publish a zero wrench command to stop sending new force or torque.
         geometry_msgs::WrenchStamped msg;
         msg.header.stamp=ros::Time::now(); msg.header.frame_id="body";
         wrench_pub_.publish(msg);
     }
     void disableWrench() {
+        // Turn off control and immediately publish a zero wrench command.
         std::lock_guard<std::mutex> lock(control_mutex_);
         wrench_active_=false; emergency_=false; emergency_done_=true;
         zeroWrench();
     }
     void beginEmergencyUnlocked() {
+        // Start a timed braking stop while fresh navigation remains available.
         if (emergency_) return;
         emergency_=true; emergency_done_=false;
         const double now=ros::Time::now().toSec();
@@ -222,6 +231,7 @@ private:
         else { emergency_done_=true; zeroWrench(); }
     }
     void setWrenchTarget(const geometry_msgs::Pose& pose, const CheckpointTarget* cp=nullptr) {
+        // Replace the controller target with a validated position and attitude.
         std::lock_guard<std::mutex> lock(control_mutex_);
         if (!running()) return;
         if (!envelope_.inside(point(pose))) throw std::runtime_error("Target outside verified free flight region");
@@ -238,6 +248,7 @@ private:
         judgment_hold_=value;
     }
     bool brakeAndWait(double seconds) {
+        // Brake and wait until the estimated linear and angular speeds are low.
         forced_recovery_=true;
         const double until=ros::Time::now().toSec()+seconds;
         while (running() && ros::Time::now().toSec()<until) {
@@ -259,6 +270,7 @@ private:
     }
     void logControl(const ib2_msgs::Navigation& sample,const tf::Quaternion& q,
                     const wrench_control::Output& out,double age,bool boundary_brake) {
+        // Record the current pose, estimated motion, and wrench command as JSON.
         std::ostringstream log;
         log<<std::fixed<<std::setprecision(6);
         log<<"V8_TELEMETRY {\"simulation_time\":"<<ros::Time::now().toSec()
@@ -290,6 +302,7 @@ private:
     }
 
     void controlLoop() {
+        // Run the wrench controller periodically using fresh navigation samples.
         double previous_tick=-1,last_log=-1,missing_since=-1,recovery_since=-1,invalid_since=-1;
         auto last_tick_wall=ros::WallTime::now();
         auto missing_wall=ros::WallTime::now();
@@ -395,6 +408,7 @@ private:
     unsigned navigation_sequence_ = 0;
 
     bool running() const {
+        // Return false after a stop or after the configured mission deadline.
         const double deadline = mission_deadline_.load();
         return ros::ok() && !stopped_ && (deadline == 0.0 || ros::Time::now().toSec() < deadline);
     }
@@ -406,6 +420,7 @@ private:
     }
 
     bool pause(double seconds) {
+        // Wait briefly while checking for mission stops and stalled simulation time.
         const auto end = ros::Time::now() + ros::Duration(seconds);
         auto previous = ros::Time::now();
         auto last_tick = ros::WallTime::now();
@@ -423,6 +438,7 @@ private:
 
     template<class Service>
     bool call(ros::ServiceClient& client, Service& service) {
+        // Call a ROS service without blocking the mission callback indefinitely.
         const auto available_until = ros::WallTime::now() + ros::WallDuration(server_timeout_);
         while (running() && !client.exists()) {
             if (ros::WallTime::now() >= available_until) {
@@ -462,6 +478,7 @@ private:
     }
 
     static std::vector<double> array(const boost::property_tree::ptree& tree) {
+        // Read a JSON numeric array and reject invalid checkpoint data.
         std::vector<double> result;
         if (!tree.data().empty()) throw std::runtime_error("Expected numeric array");
         for (const auto& item : tree) {
@@ -484,6 +501,7 @@ private:
     }
 
     std::vector<CheckpointTarget> resolve(int& goal_id) {
+        // Download checkpoint JSON and convert it into target structures.
         krpc_ib2_msgs::CheckPoints service;
         if (!call(checkpoints_service_, service)) return {};
         boost::property_tree::ptree root;
@@ -543,6 +561,7 @@ private:
 
     template<class Client>
     bool waitAction(Client& client, double timeout, const char* name, const CheckpointTarget* target = nullptr) {
+        // Wait for an action result while keeping checkpoint pose correction active.
         double last_log = -1.0;
         const auto deadline = ros::Time::now() + ros::Duration(timeout);
         auto last_sim = ros::Time::now();
@@ -589,6 +608,7 @@ private:
     }
 
     bool move(const CheckpointTarget& target, const geometry_msgs::Pose& command_pose) {
+        // Approach the target while checking that the path is collision-free.
         const auto initial=actualPose();
         if (!envelope_.segmentFree(point(initial),point(command_pose)))
             throw std::runtime_error("Selected transition is not collision-free in the configured envelope");
@@ -620,6 +640,7 @@ private:
 
     bool judgment_breached_=false;
     bool judge(const CheckpointTarget& target) {
+        // Ask the judge to score a checkpoint and record the awarded band.
         const int id=target.checkpoint_id;
         if (awarded_bands_.count(id)) return true;
         if (leg_deadline_-ros::Time::now().toSec()<1.5) return false;
@@ -658,6 +679,7 @@ private:
     }
 
     void navigationCallback(const ib2_msgs::Navigation::ConstPtr& message) {
+        // Store only a new navigation sample and update its sequence number.
         std::lock_guard<std::mutex> lock(navigation_mutex_);
         if (!message->pose.header.stamp.isZero() && !navigation_.pose.header.stamp.isZero() &&
             message->pose.header.stamp <= navigation_.pose.header.stamp) return;
@@ -687,6 +709,7 @@ private:
     }
 
     bool navigation(ib2_msgs::Navigation& sample, unsigned& sequence) {
+        // Return a fresh, finite navigation sample or mark feedback unavailable.
         std::lock_guard<std::mutex> lock(navigation_mutex_);
         if (navigation_received_.isZero() ||
             (ros::WallTime::now()-navigation_received_).toSec() > 2.0 ||
@@ -722,12 +745,14 @@ private:
         return tp+tq-route_overlap_*std::min(tp,tq);
     }
     double travelEstimate(const geometry_msgs::Pose& a,const geometry_msgs::Pose& b) const {
+        // Estimate motion time, including position and settling overhead.
         if (!envelope_.segmentFree(point(a),point(b))) return std::numeric_limits<double>::infinity();
         int kind=0;
         const double raw=baseTravel(a,b,&kind);
         return route_scale_[kind]*raw+edge_overhead_+stable_duration_+1.0;
     }
     void calibrateTravel(const geometry_msgs::Pose& from,const geometry_msgs::Pose& to,double elapsed) {
+        // Adjust route timing estimates using the measured previous leg duration.
         int kind=0; const double base=baseTravel(from,to,&kind);
         if (base<2 || !std::isfinite(elapsed)) return;
         const double observed=std::max(1.0,std::min(2.5,(elapsed-edge_overhead_-stable_duration_-1.0)/base));
@@ -766,6 +791,7 @@ private:
     StabilityWindow stability_;
 
     bool poseQualifies(const ib2_msgs::Navigation& sample,const CheckpointTarget& target) {
+        // Check position, attitude, centering, roll, and velocity tolerances.
         const double position_limit=std::min(target.radius*band_margin_,target.is_goal?goal_position_tolerance_:position_tolerance_);
         const auto scoring=scoringAngles(sample.pose.pose,target);
         const double angle=angleError(sample.pose.pose,target.pose.pose);
@@ -777,6 +803,7 @@ private:
     }
 
     bool stableSample(const CheckpointTarget& target) {
+        // Require the same valid checkpoint pose to remain stable for a duration.
         const double stable_required = target.is_goal ? goal_stable_duration_ : stable_duration_;
         ib2_msgs::Navigation sample;
         unsigned sequence;
@@ -809,6 +836,7 @@ private:
     }
 
     bool completeCheckpoint(const CheckpointTarget& target, const geometry_msgs::Pose& command_pose) {
+        // Move to a checkpoint, allow it to settle, and request judgment.
         const auto started = ros::Time::now();
         const auto initial=actualPose();
         const double predicted=travelEstimate(initial,command_pose);
@@ -833,6 +861,7 @@ private:
     }
 
     void mission() {
+        // Plan checkpoints, perform them in an efficient order, then finish the goal.
         // Start the deadline before the service call, conservatively including its latency.
         mission_started_ = ros::Time::now().toSec();
         mission_deadline_ = mission_started_.load() + mission_limit_ - finish_margin_;
@@ -866,6 +895,7 @@ private:
                      current.orientation.y,current.orientation.z,current.orientation.w);
             std::vector<geometry_msgs::Pose> poses;
             std::vector<int> groups;
+            // Add small, validated candidate poses only for the nominal checkpoint layout.
             for (size_t i=0; i<candidates.size(); ++i) {
                 const auto& cp=candidates[i];
                 poses.push_back(cp.pose.pose);
@@ -897,6 +927,7 @@ private:
             const int start_index=poses.size();
             poses.push_back(current);
             poses.push_back(goal.pose.pose);
+            // Build a route cost matrix from the current pose through all checkpoints to the goal.
             std::vector<std::vector<double>> cost(poses.size(), std::vector<double>(poses.size()));
             for (size_t i=0; i<poses.size(); ++i)
                 for (size_t j=0; j<poses.size(); ++j) {
@@ -956,6 +987,7 @@ private:
     }
 
     void startCallback(const platform_msgs::UserLogic::ConstPtr&) {
+        // Start the mission once, and stop safely if its callback reports a failure.
         if (started_.exchange(true) || !running()) return;
         try {
             mission();
@@ -980,6 +1012,7 @@ private:
 
     bool stopProcessing(platform_msgs::StopProcessingUserNode::Request&,
                         platform_msgs::StopProcessingUserNode::Response& response) {
+        // Respond to an external stop request after attempting bounded braking.
         stopped_ = true;
         cancelActions();
         const auto until=ros::WallTime::now()+ros::WallDuration(12.1);
